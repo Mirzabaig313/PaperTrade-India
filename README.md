@@ -12,7 +12,7 @@ rules, and live prices — behind a clean, Alpaca-style Python API.
 ![Status](https://img.shields.io/badge/status-alpha-orange)
 ![Tests](https://img.shields.io/badge/tests-passing-brightgreen)
 
-[Quickstart](QUICKSTART.md) · [Examples](examples/) · [Report a bug](../../issues)
+[Quickstart](QUICKSTART.md) · [Examples](examples/) · [Changelog](CHANGELOG.md) · [Report a bug](../../issues)
 
 </div>
 
@@ -57,8 +57,8 @@ print(order.filled_avg_price, order.fees_paid)
   date-versioned for mid-year statutory changes.
 - **T+1 settlement** with deliverable-quantity enforcement, plus same-day
   intraday round-trips via `ProductType.INTRADAY` and 15:15 auto-square-off.
-- **Tick / lot / price-band rules** — orders snap to the symbol's tick and
-  are rejected outside the daily band.
+- **Tick / lot / price-band rules** — orders snap to the symbol's tick, and
+  both order prices and execution prices are held inside the daily band.
 - **Order types** — market, limit, `STOP_MARKET`, `STOP_LIMIT`, and
   `BRACKET` with full OCO semantics.
 - **Synthetic L2 order book** — uses real provider depth when available,
@@ -71,11 +71,13 @@ print(order.filled_avg_price, order.fees_paid)
 
 - Built-in providers: `yfinance`, `jugaad-data`, `stooq`, `nse-bhavcopy`
   (official EOD), `nsepython`, `alphavantage`, `twelvedata`, `finnhub`,
-  plus live broker feeds `upstox` and `dhan` (real bid/ask + market depth).
+  plus live broker feeds `upstox`, `dhan` and `kite` (real bid/ask + market
+  depth).
 - Per-provider **circuit breakers**, **median aggregation** across sources,
   a first-wins `resilient_feed()` helper, and a name registry.
 - **Live NSE/BSE holiday calendar** from the exchange-published API, cached
-  with an offline fallback.
+  with an offline fallback. The bundled fallback holds NSE dates only; a
+  BSE broker uses them unless you supply BSE holidays.
 
 **Engineering & safety**
 
@@ -86,12 +88,52 @@ print(order.filled_avg_price, order.fees_paid)
   notional caps.
 - Idempotency keys, an immutable cash ledger with an invariant check,
   broker fee presets (Zerodha, Upstox, Groww, Angel One, ICICIdirect),
-  a symbol master with delisting, corporate actions (splits + dividends),
+  a symbol master with delisting, corporate actions (splits, bonuses,
+  rights and dividends),
   and a persisted event log with an in-process observability bus.
 - Multi-account support, an optional CLI, and an optional MCP server so
   LLM agents can trade through tool calls.
 
-## Installation
+## What's new in 0.1.1
+
+A correctness release, with no new features. **Back up your SQLite
+database before upgrading**: migrations run when the broker opens it.
+
+- **Upgrades keep your history.** Upgrading an old database no longer
+  deletes its trades and idempotency keys. Rows already lost by an
+  earlier upgrade cannot be restored; opening such an account logs a
+  warning.
+- **Order submission is idempotent under concurrency**, and partial
+  fills, fees, positions and cash stay consistent when fills overlap.
+- **Risk limits, cash and sellable shares are checked again at fill
+  time**, per product. Intraday square-off sells only shares bought
+  intraday.
+- **Price bands and book depth apply to the price that fills.** Orders
+  do not fill on a locked market or beyond real provider depth.
+- **DAY and AMO orders expire with the session they belong to**, and the
+  intraday cutoff is enforced.
+- **Flat fees are charged once per order**, and intraday sells pay no DP
+  charge.
+- **BSE brokers use BSE prices and calendar.** Invalid prices fall
+  through to the next provider, and provider outages are no longer read
+  as "no data".
+- **Symbols are case- and whitespace-insensitive**, including symbols
+  stored by earlier versions.
+
+Some behaviour changed on purpose. The ones most likely to affect an
+existing strategy:
+
+- A default broker on a feed with no bid or ask now pays the configured
+  slippage (5 bps by default). It used to fill at exactly the last price.
+- A queued order that fails an account check when it fills is rejected.
+  An order with insufficient cash used to stay pending.
+- A market-entry bracket that cannot execute raises an error. It used to
+  return a rejected parent order.
+- An AMO left unfilled expires at the close of its session.
+
+The full list is in the [changelog](CHANGELOG.md).
+
+## Installation & Upgrade
 
 ```bash
 pip install papertrade-india               # core
@@ -102,6 +144,27 @@ pip install 'papertrade-india[dev]'        # + tests and linting
 ```
 
 Requires Python 3.10+.
+
+To upgrade an existing install:
+
+```bash
+pip install --upgrade papertrade-india
+python -c "import papertrade_india; print(papertrade_india.__version__)"
+```
+
+**Back up your SQLite database before you upgrade.** The broker migrates
+the file the first time it opens it with a new version, and a migration
+cannot be undone:
+
+```bash
+cp data/india_paper.db data/india_paper.db.backup
+```
+
+`data/india_paper.db` is the default path; use the `db_path` you passed to
+`IndiaPaperBroker` if it differs. If the database is in use, stop the
+process first so the copy is complete. Then read the
+[changelog](CHANGELOG.md) for behaviour changes before running a strategy
+on the new version.
 
 ## Quickstart
 
@@ -121,8 +184,18 @@ for position in broker.get_positions():
 account = broker.get_account()
 print(f"Equity: ₹{account.equity:,.2f}  Cash: ₹{account.cash:,.2f}")
 
-# Realize P&L
+# Realize P&L. Under the default T+1 settlement, delivery shares can be
+# sold from the next trading day.
 broker.sell("RELIANCE", 10)
+```
+
+For a same-day round trip, trade the intraday product:
+
+```python
+from papertrade_india import ProductType
+
+broker.buy("RELIANCE", 10, product_type=ProductType.INTRADAY)
+broker.sell("RELIANCE", 10, product_type=ProductType.INTRADAY)
 ```
 
 The full getting-started walkthrough and a worked example for **every**
@@ -184,10 +257,13 @@ Defaults match a typical discount-broker delivery account:
 | GST | 18% on (brokerage + exchange) | Both sides |
 | SEBI charges | ₹10 per crore | Both sides |
 | Stamp duty | 0.015% | Buy only |
-| DP charge | ₹13.5 | Sell only |
+| DP charge | ₹13.5 | Delivery sells, once per order |
 
-Override any field via `FeeConfig`, or use a named preset, to model
-intraday or full-service brokers.
+Flat components (the DP charge, a flat brokerage and the brokerage cap)
+are charged once per order, however many partial fills it has. Intraday
+sells pay no DP charge. Override any field via `FeeConfig`, or use a named
+preset, to model intraday or full-service brokers. Formulas are in
+[docs/FEES.md](docs/FEES.md).
 
 ## Scope & limitations
 
@@ -199,9 +275,13 @@ replica:
 |:---|:---|
 | Synthetic order book, not a real matching engine | Uses real provider depth when available; accurate for retail order sizes. True queue priority isn't reproducible from retail data. |
 | Snapshot prices, not a tick stream | Fills price off the latest snapshot — negligible at daily/swing cadence. |
-| Corporate actions applied manually | Via `apply_split` / `apply_dividend`. |
+| Corporate actions applied manually | Via `apply_split`, `apply_bonus`, `apply_rights` and `apply_dividend`. Resting orders are not adjusted by a split or bonus. |
+| Market orders fill in full or not at all | A market order that real provider depth cannot supply is declined; there are no partial market fills. |
+| BSE holidays are not bundled | Supply them, or use the live holiday provider. |
 | No margin, leverage, or short selling | Cash, long-only by design. |
 | No options or F&O | Equity only. |
+
+Release history and behaviour changes are in the [changelog](CHANGELOG.md).
 
 ## Contributing
 
@@ -211,7 +291,7 @@ test suite before submitting:
 ```bash
 pip install -e '.[dev]'
 pytest
-ruff check src tests
+ruff check src tests examples
 ```
 
 ## License
