@@ -9,6 +9,8 @@ from __future__ import annotations
 from papertrade_india import (
     IndiaPaperBroker,
     PriceFeed,
+    SettlementConfig,
+    SettlementMode,
 )
 
 
@@ -34,6 +36,10 @@ def main() -> None:
         initial_capital=500_000,
         db_path="examples/_local/backtest.db",
         account_id="backtest",
+        # Same-day buy and sell of delivery shares needs T+0 settlement.
+        # The default is T+1, where shares bought today cannot be sold as
+        # delivery until the next trading day.
+        settlement_config=SettlementConfig(mode=SettlementMode.T_PLUS_0),
         price_feed=feed,
         enforce_market_hours=False,
     )

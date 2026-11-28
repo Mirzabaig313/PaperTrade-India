@@ -18,6 +18,8 @@ from papertrade_india import (
     IndiaPaperBroker,
     PriceFeed,
     ReplayClock,
+    SettlementConfig,
+    SettlementMode,
     SlippageConfig,
 )
 
@@ -49,6 +51,10 @@ def main() -> None:
         initial_capital=500_000,
         db_path="examples/_local/backtest_replay.db",
         account_id="bt-replay",
+        # Same-day buy and sell of delivery shares needs T+0 settlement.
+        # The default is T+1, where shares bought today cannot be sold as
+        # delivery until the next trading day.
+        settlement_config=SettlementConfig(mode=SettlementMode.T_PLUS_0),
         price_feed=feed,
         clock=clock,
         slippage_config=SlippageConfig(bps=5.0),
