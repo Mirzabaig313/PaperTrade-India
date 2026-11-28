@@ -155,19 +155,33 @@ sell()
 
 ```
 LimitOrderWatcher.tick()
- ├─ broker.get_orders(status=PENDING)            # snapshot
- ├─ for each unique symbol: price_feed.get_price()
+ ├─ expire DAY orders whose own session has closed
+ ├─ broker.get_orders(open)                      # pointers only
+ ├─ for each unique symbol: one quote snapshot   # price + freshness flags
  └─ for each crossing order:
-     broker._execute_limit_fill(order, price):
-         persistence.transaction():
-             ├─ UPDATE orders SET status=FILLED  # claim, race-safe
-             │   WHERE status='pending'          #
-             ├─ if rowcount == 0:                #
-             │   raise OrderNoLongerPending      # rolls back
+     broker._execute_limit_fill(order, snapshot):
+         check the snapshot (stale, real-time, price band)   # before any write
+         persistence.transaction():               # BEGIN IMMEDIATE
+             ├─ SELECT the order row              # current state, not the snapshot
+             ├─ if not pending / partially filled:
+             │   raise OrderNoLongerPending       # rolls back
+             ├─ revalidate: position caps and cash (buys),
+             │   sellable shares for the product (sells)
+             │   └─ on failure: mark REJECTED / CANCELLED, commit,
+             │      then raise OrderRejectedAtFill
              ├─ _apply_buy / _apply_sell
-             ├─ UPDATE realized_pl on order
+             ├─ UPDATE orders (filled qty, avg price, fees, realized P&L)
              └─ _record_trade
 ```
+
+The order passed in is only a pointer. Remaining quantity, fees and status
+come from the row read inside the write transaction, so two watchers that
+picked the same order each add their own slice.
+
+A refusal that depends on the market (stale or delayed quote, price band,
+no liquidity, intraday cutoff) is raised before any write. The order stays
+open and is retried on a later tick. A refusal that depends on the account
+(cash, shares, position caps) ends the order.
 
 ## Cost-basis convention
 

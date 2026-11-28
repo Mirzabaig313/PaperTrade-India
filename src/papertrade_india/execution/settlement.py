@@ -240,6 +240,32 @@ class SettlementEngine:
         )
         return sid
 
+    def rescale_pending_buys(
+        self,
+        conn: sqlite3.Connection,
+        account_id: str,
+        symbol: str,
+        factor: float,
+    ) -> int:
+        """Multiply the quantity of ``symbol``'s pending buy rows by
+        ``factor``. Returns the number of rows changed.
+
+        Called in the transaction of a split or bonus, with the factor
+        it applied to the account's position: shares bought for delivery
+        and not yet settled are still undelivered after the action, just
+        more (or fewer) of them, so :meth:`unsettled_buy_qty` must scale
+        with the position. Settled rows are history and sell rows carry
+        cash, so neither is touched. A no-op when nothing is pending
+        (always, in T+0 mode).
+        """
+        cur = conn.execute(
+            "UPDATE pending_settlements SET qty = qty * ? "
+            "WHERE account_id = ? AND symbol = ? AND side = 'buy' "
+            "AND status = 'pending'",
+            (factor, account_id, symbol),
+        )
+        return cur.rowcount
+
     # ── Daily roll ────────────────────────────────────────────────────
 
     def settle_due(
@@ -285,8 +311,24 @@ class SettlementEngine:
         In T+0 mode, unsettled buys is always 0, so this returns
         ``position_qty`` unchanged.
         """
+        in_flight = self.unsettled_buy_qty(conn, account_id, symbol, as_of)
+        return max(0.0, position_qty - in_flight)
+
+    def unsettled_buy_qty(
+        self,
+        conn: sqlite3.Connection,
+        account_id: str,
+        symbol: str,
+        as_of: date,
+    ) -> float:
+        """Shares of ``symbol`` from DELIVERY buys not yet settled.
+
+        Only delivery buys are enqueued, so this is exactly the part of
+        the position no product may sell today (an INTRADAY sell may not
+        borrow them either). Always 0 in T+0 mode.
+        """
         if self.config.mode != SettlementMode.T_PLUS_1:
-            return position_qty
+            return 0.0
         row = conn.execute(
             "SELECT COALESCE(SUM(qty), 0) AS in_flight "
             "FROM pending_settlements "
@@ -294,8 +336,7 @@ class SettlementEngine:
             "AND status = 'pending' AND settle_on > ?",
             (account_id, symbol, as_of.isoformat()),
         ).fetchone()
-        in_flight = float(row["in_flight"]) if row else 0.0
-        return max(0.0, position_qty - in_flight)
+        return float(row["in_flight"]) if row else 0.0
 
     # ── Auto square-off helper ───────────────────────────────────────
 

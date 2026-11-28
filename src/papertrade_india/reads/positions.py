@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from ..domain.models import Exchange, Position
+from ..infrastructure.symbols import normalize_symbol
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..broker import IndiaPaperBroker
@@ -32,8 +33,10 @@ def mark_price(broker: IndiaPaperBroker, symbol: str) -> tuple[float, str]:
     - Otherwise falls back to the legacy last-price behavior.
 
     Raises whatever the price feed raises so callers can decide between
-    fall-back and propagation.
+    fall-back and propagation. The symbol is normalized first, so a
+    case or whitespace variant is priced as the same instrument.
     """
+    symbol = normalize_symbol(symbol)
     if broker.mark_to_bid:
         try:
             mq = broker.price_feed.get_market_quote(symbol)
@@ -94,7 +97,12 @@ def list_all(broker: IndiaPaperBroker) -> list[Position]:
 
 
 def get(broker: IndiaPaperBroker, symbol: str) -> Position | None:
-    """Direct O(1) lookup against the (account_id, symbol) primary key."""
+    """Direct O(1) lookup against the (account_id, symbol) primary key.
+
+    ``symbol`` is normalized first (stripped, upper-cased), the form
+    every order stores, so ``" xyz "`` finds the ``XYZ`` position.
+    """
+    symbol = normalize_symbol(symbol)
     with broker.persistence.read() as conn:
         row = conn.execute(
             "SELECT symbol, exchange, qty, avg_cost, entry_date "
@@ -145,7 +153,9 @@ def basis_breakdown(broker: IndiaPaperBroker, symbol: str) -> dict | None:
     haven't been reversed by a subsequent sell.
 
     Returns ``None`` if no open position exists for ``symbol``.
+    ``symbol`` is normalized first, for the position and the ledger.
     """
+    symbol = normalize_symbol(symbol)
     pos = get(broker, symbol)
     if pos is None:
         return None

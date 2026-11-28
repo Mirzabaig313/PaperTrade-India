@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "PaperTrade-India"
-version = "0.1.0.dev0"
+version = "0.1.1"
 description = "Production-grade simulated broker for NSE/BSE paper trading"
 readme = "README.md"
 license = { file = "LICENSE" }

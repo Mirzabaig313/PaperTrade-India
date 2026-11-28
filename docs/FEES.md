@@ -12,7 +12,13 @@ How `IndianFeeEngine` computes fees on each order leg.
 | GST | 18% × (brokerage + exchange charge) | ✓ | ✓ | Not on STT/SEBI/stamp |
 | SEBI charges | 0.0001% (₹10 per crore) | ✓ | ✓ | |
 | Stamp duty | 0.015% of turnover | ✓ |   | Buy only (delivery) |
-| DP charge | ₹13.5 flat | | ✓ | Per sell order in this simulator |
+| DP charge | ₹13.5 flat | | ✓ | Once per delivery sell order; never on intraday sells |
+
+Flat components are charged once per order, however many partial fills
+the order has: the DP charge, a flat brokerage (`brokerage_flat`) and the
+brokerage cap (`brokerage_max`). Each partial fill pays the order's fees
+so far minus what earlier fills already paid. Turnover-based components
+come out the same either way.
 
 Sources for the rates: paraphrased from public Indian discount-broker
 fee structures (Zerodha, Upstox, Groww, Angel One) published 2025–2026.

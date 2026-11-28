@@ -32,13 +32,16 @@ from .domain.exceptions import (
     IdempotencyConflict,
     IndiaPaperBrokerError,
     InsufficientFundsError,
+    InsufficientLiquidityError,
     InsufficientSharesError,
+    IntradayCutoffError,
     InvalidOrderError,
     KillSwitchActive,
     LotSizeViolation,
     MarginNotSupported,
     MarketClosedError,
     OrderNoLongerPending,
+    OrderRejectedAtFill,
     PriceBandViolation,
     PriceUnavailableError,
     RandomBrokerRejection,
@@ -245,6 +248,9 @@ __all__ = [
     "RandomBrokerRejection",
     "MarginNotSupported",
     "AMOWindowClosedError",
+    "InsufficientLiquidityError",
+    "IntradayCutoffError",
+    "OrderRejectedAtFill",
 ]
 
-__version__ = "0.1.0.dev0"
+__version__ = "0.1.1"

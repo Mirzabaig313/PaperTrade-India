@@ -61,11 +61,16 @@ class JugaadDataProvider(MarketDataProvider):
             logger.warning("jugaad-data failed for %s: %s", symbol, e)
             raise ProviderError(f"jugaad-data failed for {symbol}: {e}") from e
 
+        if not isinstance(data, dict):
+            raise ProviderError(f"jugaad-data returned an unexpected response for {symbol}")
         try:
             price_info = data.get("priceInfo") or {}
             last = float(price_info["lastPrice"])
         except (KeyError, TypeError, ValueError):
-            return None  # symbol unknown to NSE
+            # An object with no price block is how an unknown symbol comes
+            # back, and the library offers no status to tell it from a
+            # partial reply, so this stays "unknown".
+            return None
 
         # ``iNavValue`` exists in some NSE responses but isn't a true bid;
         # we leave bid/ask out and let consumers detect missing fields.

@@ -10,7 +10,8 @@ A small set of guardrails an autonomous agent actually needs:
   ``None`` (the default) allows everything. Empty list = allow nothing,
   for a "manual approval" workflow.
 - **Per-order notional cap**: max INR value of any single order. Prevents
-  fat-finger fills.
+  fat-finger fills. A buy is checked at submission at the highest price
+  it is known it may fill at, and again at its actual fill price.
 - **Per-position notional cap**: max INR value of any single position.
   Enforced post-fill (hypothetical).
 - **Per-position equity-fraction cap**: position cannot exceed X% of
@@ -21,6 +22,14 @@ Each control is independent; pass ``None`` (or omit) any field to disable.
 Risk checks run inside ``IndiaPaperBroker._submit_order`` *before* market
 hours / price feed / DB writes. A violation raises ``RiskViolation`` (or
 ``KillSwitchActive`` for the kill switch). No state is mutated.
+
+Queued orders (limit, stop, bracket legs, AMO) fill later, after other
+orders may have grown the position, and at a price not known at
+submission. :meth:`RiskEngine.check_fill` re-applies the per-order
+notional cap and the position caps to buys at fill time, at the fill
+price and against the then-current position, inside the fill's write
+transaction. Sells are not re-checked, so an accepted exit is never
+stranded.
 """
 
 from __future__ import annotations
@@ -122,21 +131,55 @@ class RiskEngine:
                 f"({len(wl)} symbol(s) allowed)"
             )
 
-        notional = ctx.qty * ctx.price
-        if (
-            self.config.max_order_notional is not None
-            and notional > self.config.max_order_notional
-        ):
-            raise RiskViolation(
-                f"Order notional ₹{notional:,.2f} exceeds cap "
-                f"₹{self.config.max_order_notional:,.2f}"
-            )
+        self._check_order_notional(ctx.qty * ctx.price)
 
         # Position-level caps only apply on buys (sells reduce exposure).
         if ctx.side == OrderSide.BUY:
             self._check_post_fill_position(ctx)
 
+    def check_fill(
+        self,
+        ctx: RiskContext,
+        *,
+        order_notional: float | None = None,
+    ) -> None:
+        """Fill-time re-check, buys only: per-order notional and position caps.
+
+        ``ctx`` must describe the position as it stands in the fill's
+        write transaction and the slice actually being filled, so the
+        position caps hold after earlier fills of other queued orders.
+
+        ``max_order_notional`` is applied again at the actual fill price,
+        because the submission check could only use a price known then:
+        a buy stop or AMO fills at whatever the market is when it
+        executes, and an AMO placed while the feed was down was checked
+        at no price at all. ``order_notional`` is the whole order's value
+        at this fill (slices already filled at their prices plus the rest
+        at this price), so a partial slice is judged on the order it
+        belongs to; omitted, it is ``ctx.qty * ctx.price``.
+
+        Sells are never checked, and the kill switch and whitelist are
+        submission gates that are not re-applied: either would strand an
+        already accepted exit (a stop-loss sell under an engaged kill
+        switch).
+        """
+        if ctx.side != OrderSide.BUY:
+            return
+        notional = (
+            order_notional if order_notional is not None
+            else ctx.qty * ctx.price
+        )
+        self._check_order_notional(notional)
+        self._check_post_fill_position(ctx)
+
     # ── Helpers ────────────────────────────────────────────────────────
+
+    def _check_order_notional(self, notional: float) -> None:
+        cap = self.config.max_order_notional
+        if cap is not None and notional > cap:
+            raise RiskViolation(
+                f"Order notional ₹{notional:,.2f} exceeds cap ₹{cap:,.2f}"
+            )
 
     def _check_post_fill_position(self, ctx: RiskContext) -> None:
         """Compute the hypothetical post-fill position value and apply caps."""

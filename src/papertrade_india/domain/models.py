@@ -14,7 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Literal
+from typing import Any, Literal
 
 
 class OrderType(str, Enum):
@@ -52,12 +52,17 @@ class OrderStatus(str, Enum):
     States used today by the simulator:
       - PENDING: limit order queued, awaiting price condition
       - FILLED: market order or limit order completed
-      - CANCELLED: explicitly cancelled by the user before fill
+      - PARTIALLY_FILLED: some slices filled, the rest still working
+      - CANCELLED: cancelled by the user, by bracket OCO, or (with
+        ``rejection_reason`` set) a partially filled order that failed
+        fill-time revalidation
+      - REJECTED: a queued order that failed fill-time revalidation
+        (position cap, funds, sellable shares) before any slice filled;
+        ``rejection_reason`` says why
       - EXPIRED: DAY-tif limit order swept at session close
 
-    Reserved for future use (defined for forward compatibility):
-      - PARTIALLY_FILLED: when partial-fill modeling is added
-      - REJECTED: surfaced when broker-side validation rejects pre-fill
+    Submission-time validation failures raise instead and persist no
+    order row.
     """
 
     PENDING = "pending"
@@ -211,3 +216,73 @@ class Trade:
     fees: float
     realized_pl: float = 0.0         # Only on sells
     executed_at: datetime = field(default_factory=datetime.now)
+
+
+# Source label the price feed puts on a quote served from its last-known
+# cache after every live provider failed.
+LONG_CACHE_SOURCE = "long_cache"
+
+
+@dataclass(frozen=True)
+class FillQuote:
+    """One quote snapshot that a single fill decision is made from.
+
+    Every check and every number of one fill comes from the same object:
+    whether a limit or stop is crossed, the stale and real-time guards,
+    the execution price, the book walk and contra-side check (``book``)
+    and the band reference (``prev_close``). Fetching again part-way
+    through a decision could let one quote pass the guards while another
+    sets the price.
+
+    ``book`` is the provider's rich quote (bid/ask/depth/prev close) or
+    ``None`` when the feed only offers a bare price. ``is_stale`` means
+    the price came from the feed's last-known cache because every live
+    provider failed; ``is_real_time`` is the provider's own flag.
+    """
+
+    price: float
+    is_stale: bool
+    is_real_time: bool
+    source: str = "unknown"
+    fetched_at: datetime | None = None
+    book: Any = None
+
+    @property
+    def prev_close(self) -> float | None:
+        """Previous close carried by the snapshot, or ``None`` if unknown."""
+        return getattr(self.book, "prev_close", None) if self.book else None
+
+    @classmethod
+    def fetch(cls, feed: Any, symbol: str) -> FillQuote:
+        """Take one snapshot of ``symbol`` from ``feed``.
+
+        A live provider's rich quote (bid/ask/depth, real-time flag) is
+        used whole. When the feed could only answer from its last-known
+        cache, that answer carries no book anyway, so the snapshot is the
+        feed's plain ``get_quote`` instead: it applies the feed's own
+        staleness rule (a price seeded or fetched moments ago is served
+        fresh from the short cache, an older one is stale). Either way
+        the decision uses exactly one quote object. A feed with only
+        ``get_quote`` gives a price-only snapshot. Errors from the feed
+        (``PriceUnavailableError``) propagate.
+        """
+        get_market_quote = getattr(feed, "get_market_quote", None)
+        if callable(get_market_quote):
+            mq = get_market_quote(symbol)
+            if getattr(mq, "source", None) != LONG_CACHE_SOURCE:
+                return cls(
+                    price=float(mq.last),
+                    is_stale=False,
+                    is_real_time=bool(getattr(mq, "is_real_time", False)),
+                    source=str(getattr(mq, "source", "unknown")),
+                    fetched_at=getattr(mq, "timestamp", None),
+                    book=mq,
+                )
+        q = feed.get_quote(symbol)
+        return cls(
+            price=float(q.price),
+            is_stale=bool(q.is_stale),
+            is_real_time=bool(getattr(q, "is_real_time", True)),
+            source=str(getattr(q, "source", "unknown")),
+            fetched_at=getattr(q, "fetched_at", None),
+        )

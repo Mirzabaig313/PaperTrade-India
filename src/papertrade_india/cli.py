@@ -194,7 +194,12 @@ def expire_day_orders(
     db: str = typer.Option("data/india_paper.db", help="SQLite DB path"),
     account_id: str = typer.Option("default", "--account", help="Account ID"),
 ) -> None:
-    """Expire all PENDING DAY-tif limit orders. Run at session close."""
+    """Expire open DAY orders, including partially filled remainders.
+
+    With market-hours enforcement on, only orders whose own session has
+    closed are expired; with it off, every open DAY order is. A partially
+    filled order keeps its fills and its remainder is cancelled.
+    """
     b = _broker(db, account_id)
     n = b.expire_stale_day_orders()
     console.print(f"[green]Expired {n} DAY order(s).[/green]")

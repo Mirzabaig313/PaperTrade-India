@@ -162,7 +162,8 @@ def test_basis_breakdown_zero_fees_config(tmp_path, stub_provider, price_feed):
     assert bd is not None
     assert bd["ledger_buy_fees"] == 0.0
     assert bd["fees_in_basis"] == 0.0
-    assert bd["principal"] == pytest.approx(1000.0, abs=0.01)
+    # The default 5 bps slippage applies (a bare price, no book to walk).
+    assert bd["principal"] == pytest.approx(1000.5, abs=0.01)
 
 
 # ── verify_cash_invariant logging ────────────────────────────────────

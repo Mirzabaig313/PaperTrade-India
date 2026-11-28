@@ -67,6 +67,54 @@ def test_kite_parses_quote_with_depth() -> None:
     assert q.spread_bps is not None
 
 
+def _vwap_for_buy(q, qty: int) -> float:
+    """Walk the quote's real ladder through the book simulator."""
+    from papertrade_india.domain.models import OrderSide
+    from papertrade_india.execution.book import OrderBookSimulator
+
+    sim = OrderBookSimulator()
+    book = sim.book_from_levels("X", q.last, q.bids, q.asks, tick_size=0.05)
+    fill = sim.walk_book(book, OrderSide.BUY, qty)
+    assert fill.fully_filled
+    return fill.avg_price
+
+
+# Two one-share asks at 101 and 103: a two-share buy must walk both.
+_LADDER_DEPTH = {
+    "buy": [
+        {"price": 100.0, "quantity": 5, "orders": 1},
+        {"price": 99.0, "quantity": 7, "orders": 2},
+    ],
+    "sell": [
+        {"price": 101.0, "quantity": 1, "orders": 1},
+        {"price": 103.0, "quantity": 1, "orders": 1},
+        # Padding level with no liquidity must be skipped.
+        {"price": 0, "quantity": 0, "orders": 0},
+    ],
+}
+
+
+def test_kite_carries_full_depth_ladder() -> None:
+    # Regression: Kite kept only the best bid/ask and dropped the
+    # deeper levels, so the simulator could not walk the real book.
+    payload = {"NSE:X": {"last_price": 100.5, "depth": _LADDER_DEPTH}}
+    q = KiteProvider(exchange="NSE", kite=_FakeKite(payload)).get_quote("X")
+    assert q is not None
+    assert q.has_depth is True
+    assert q.bids == ((100.0, 5), (99.0, 7))
+    assert q.asks == ((101.0, 1), (103.0, 1))
+    assert (q.ask, q.ask_size) == (101.0, 1)
+    assert _vwap_for_buy(q, 2) == pytest.approx(102.0)
+
+
+def test_kite_without_depth_has_no_ladder() -> None:
+    payload = {"NSE:X": {"last_price": 100.5}}
+    q = KiteProvider(exchange="NSE", kite=_FakeKite(payload)).get_quote("X")
+    assert q is not None
+    assert q.bids is None and q.asks is None
+    assert q.has_depth is False
+
+
 def test_kite_unknown_symbol_returns_none() -> None:
     p = KiteProvider(exchange="NSE", kite=_FakeKite({}))
     assert p.get_quote("NOSUCH") is None
@@ -148,6 +196,33 @@ def test_dhan_parses_quote_with_security_map() -> None:
     assert q.prev_close == 2920.0
     assert q.source == "dhan"
     assert q.is_real_time is True
+
+
+def _dhan_payload(block: dict) -> dict:
+    return {"status": "success", "data": {"data": {"NSE_EQ": {"2885": block}}}}
+
+
+def test_dhan_carries_full_depth_ladder() -> None:
+    # Regression: Dhan kept only the best bid/ask and dropped the
+    # deeper levels of its 5-level depth.
+    resp = _dhan_payload({"last_price": 100.5, "depth": _LADDER_DEPTH})
+    p = DhanProvider(security_id_map={"X": "2885"}, dhan=_FakeDhan(resp))
+    q = p.get_quote("X")
+    assert q is not None
+    assert q.has_depth is True
+    assert q.bids == ((100.0, 5), (99.0, 7))
+    assert q.asks == ((101.0, 1), (103.0, 1))
+    assert (q.ask, q.ask_size) == (101.0, 1)
+    assert _vwap_for_buy(q, 2) == pytest.approx(102.0)
+
+
+def test_dhan_without_depth_has_no_ladder() -> None:
+    resp = _dhan_payload({"last_price": 100.5})
+    p = DhanProvider(security_id_map={"X": "2885"}, dhan=_FakeDhan(resp))
+    q = p.get_quote("X")
+    assert q is not None
+    assert q.bids is None and q.asks is None
+    assert q.has_depth is False
 
 
 def test_dhan_unresolved_symbol_returns_none() -> None:
@@ -375,6 +450,72 @@ def test_upstox_network_error_raises(monkeypatch: pytest.MonkeyPatch) -> None:
         instrument_key_map={"RELIANCE": "NSE_EQ|INE002A01018"},
     )
     with pytest.raises(ProviderError, match="fetch failed"):
+        p.get_quote("RELIANCE")
+
+
+# ── Failures must not look like "unknown symbol" ─────────────────────
+#
+# A circuit breaker counts any call that returns as a success, so a feed
+# that turns an outage or a garbled reply into ``None`` looks healthy.
+
+
+def test_kite_non_dict_response_raises() -> None:
+    p = KiteProvider(kite=_FakeKite("<html>bad gateway</html>"))  # type: ignore[arg-type]
+    with pytest.raises(ProviderError, match="unexpected"):
+        p.get_quote("RELIANCE")
+
+
+def test_dhan_failure_status_raises() -> None:
+    # The dhanhq client reports errors as a returned failure payload
+    # instead of raising.
+    resp = {
+        "status": "failure",
+        "remarks": {"error_code": "DH-904", "error_message": "Too many requests"},
+        "data": "",
+    }
+    p = DhanProvider(security_id_map={"RELIANCE": "2885"}, dhan=_FakeDhan(resp))
+    with pytest.raises(ProviderError, match="failure"):
+        p.get_quote("RELIANCE")
+
+
+def test_dhan_non_dict_response_raises() -> None:
+    p = DhanProvider(security_id_map={"RELIANCE": "2885"}, dhan=_FakeDhan("oops"))  # type: ignore[arg-type]
+    with pytest.raises(ProviderError, match="unexpected"):
+        p.get_quote("RELIANCE")
+
+
+def test_dhan_resolver_outage_propagates_as_provider_error() -> None:
+    def _boom(_sym: str, _seg: str) -> str | None:
+        raise ProviderError("instrument master download failed")
+
+    p = DhanProvider(resolve=_boom, dhan=_FakeDhan(_DHAN_RESP))
+    with pytest.raises(ProviderError, match="download failed"):
+        p.get_quote("RELIANCE")
+
+
+def _upstox_with_body(monkeypatch: pytest.MonkeyPatch, body: str) -> UpstoxProvider:
+    monkeypatch.setattr(
+        "papertrade_india.providers.upstox.urllib.request.urlopen",
+        lambda *_a, **_kw: _FakeResponse(body),
+    )
+    return UpstoxProvider(
+        access_token="X",
+        instrument_key_map={"RELIANCE": "NSE_EQ|INE002A01018"},
+    )
+
+
+def test_upstox_error_status_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = json.dumps(
+        {"status": "error", "errors": [{"errorCode": "UDAPI100050", "message": "x"}]},
+    )
+    p = _upstox_with_body(monkeypatch, body)
+    with pytest.raises(ProviderError, match="error"):
+        p.get_quote("RELIANCE")
+
+
+def test_upstox_non_dict_payload_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    p = _upstox_with_body(monkeypatch, json.dumps(["not", "an", "object"]))
+    with pytest.raises(ProviderError, match="unexpected"):
         p.get_quote("RELIANCE")
 
 

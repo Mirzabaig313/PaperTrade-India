@@ -12,6 +12,7 @@ import logging
 from fractions import Fraction
 from typing import TYPE_CHECKING
 
+from ..infrastructure.symbols import normalize_symbol
 from . import store as _store
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -45,9 +46,21 @@ def apply(
     notes:
         Optional free-text annotation stored on the action row.
 
+    ``symbol`` is normalized (stripped, upper-cased) before use, so
+    it matches the position orders created.
+
+    When the account holds the symbol, the same transaction also scales
+    its pending T+1 delivery buys by the ratio (the undelivered shares
+    are still undelivered, just more or fewer of them) and writes a
+    ``corporate_action`` event recording the old and new quantity and
+    ``last_trade_rowid``, the account's highest trade rowid at that
+    moment, which tells the intraday replay which trades came before
+    the split even when they share its timestamp.
+
     Returns the action id. Idempotency is *not* enforced — calling twice
     applies the split twice. Wrap in your own dedup if needed.
     """
+    symbol = normalize_symbol(symbol)
     if ratio_num <= 0 or ratio_den <= 0:
         raise ValueError("ratio components must be positive integers")
     ratio = Fraction(ratio_num, ratio_den)
@@ -85,6 +98,10 @@ def apply(
             "WHERE account_id = ? AND symbol = ?",
             (new_qty, new_avg, ctx.account_id, symbol),
         )
+        ctx.settlement.rescale_pending_buys(
+            conn, account_id=ctx.account_id, symbol=symbol,
+            factor=ratio_num / ratio_den,
+        )
         ctx.emit(
             conn,
             event_type="corporate_action",
@@ -96,6 +113,9 @@ def apply(
                 "ex_date": ex_date,
                 "old_qty": old_qty,
                 "new_qty": new_qty,
+                "last_trade_rowid": _store.last_trade_rowid(
+                    conn, ctx.account_id,
+                ),
             },
         )
 

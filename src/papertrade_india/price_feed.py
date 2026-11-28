@@ -44,6 +44,7 @@ from .providers import (
     YFinanceProvider,
 )
 from .providers.base import ProviderError as _ProviderError
+from .providers.base import is_valid_price as _is_valid_price
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +116,13 @@ class PriceFeed:
     (which carries source/timestamp/staleness directly); when it's the
     legacy shape we fabricate a quote with ``source=type(provider).__name__``
     and ``fetched_at=now``.
+
+    A feed is bound to one venue (``exchange``, default ``"NSE"``). The
+    venue picks the default provider chain (Yahoo ``.NS`` + jugaad-data
+    for NSE; Yahoo ``.BO`` only for BSE, since jugaad-data is NSE-only)
+    and scopes every cache entry, so an NSE price is never served for a
+    BSE request. An explicit ``providers`` list is used as given — the
+    caller is responsible for pointing those providers at the venue.
     """
 
     def __init__(
@@ -122,12 +130,20 @@ class PriceFeed:
         providers: list[PriceProvider | MarketDataProvider] | None = None,
         cache_ttl_seconds: int = 60 * 60,
         short_cache_ttl_seconds: float = 5.0,
+        *,
+        exchange: str = "NSE",
     ) -> None:
+        self.exchange = str(getattr(exchange, "value", exchange)).upper()
+        if self.exchange not in _DEFAULT_CHAINS:
+            raise ValueError(
+                f"Unsupported exchange {exchange!r}; "
+                f"expected one of {sorted(_DEFAULT_CHAINS)}",
+            )
         self.cache = CachedLastKnownProvider(ttl_seconds=cache_ttl_seconds)
         self.providers: list[PriceProvider | MarketDataProvider] = (
             providers
             if providers is not None
-            else [YFinanceProvider("NS"), JugaadDataProvider()]
+            else _DEFAULT_CHAINS[self.exchange]()
         )
         self._short_cache = InMemoryShortCache(ttl_seconds=short_cache_ttl_seconds)
 
@@ -145,7 +161,7 @@ class PriceFeed:
         # Short cache check — preserves the cached quote's real-time
         # provenance so a delayed feed can't be laundered into a
         # real-time hit (which would defeat enforce_real_time).
-        cached = self._short_cache.get(symbol)
+        cached = self._short_cache.get(symbol, self.exchange)
         if cached is not None:
             price, t, is_real_time = cached
             return Quote(
@@ -159,8 +175,10 @@ class PriceFeed:
         for provider in self.providers:
             quote = self._call_provider(provider, symbol)
             if quote is not None:
-                self.cache.update(symbol, quote.last)
-                self._short_cache.put(symbol, quote.last, quote.is_real_time)
+                self.cache.update(symbol, quote.last, self.exchange)
+                self._short_cache.put(
+                    symbol, quote.last, quote.is_real_time, self.exchange,
+                )
                 # Quote.is_stale historically means "served from the
                 # long cache", *not* "delayed feed". A live yfinance
                 # quote is delayed but not stale in this sense.
@@ -173,7 +191,7 @@ class PriceFeed:
                 )
 
         # Last resort: long-lived cache.
-        cached_quote = self.cache.get_quote(symbol)
+        cached_quote = self.cache.get_quote(symbol, self.exchange)
         if cached_quote is not None:
             logger.warning(
                 "Using cached price for %s — all live providers failed "
@@ -194,9 +212,20 @@ class PriceFeed:
         )
 
     def prime(self, symbol: str, price: float) -> None:
-        """Seed the cache (useful in tests, or with EOD bhavcopy data)."""
-        self.cache.update(symbol, price)
-        self._short_cache.put(symbol, price)
+        """Seed the cache (useful in tests, or with EOD bhavcopy data).
+
+        A seed is not a live observation, so it is cached as *not*
+        real-time: the broker's ``enforce_real_time`` guard rejects it.
+        A non-finite or non-positive seed is ignored (logged), like an
+        invalid provider price.
+        """
+        if not _is_valid_price(price):
+            logger.warning("Ignoring invalid seed %r for %s", price, symbol)
+            return
+        self.cache.update(symbol, price, self.exchange)
+        self._short_cache.put(
+            symbol, price, is_real_time=False, exchange=self.exchange,
+        )
 
     # ── Internals ─────────────────────────────────────────────────────
 
@@ -208,8 +237,24 @@ class PriceFeed:
         """Call ``provider`` and normalize its return into a MarketQuote.
 
         Accepts both legacy ``get_price(symbol) -> float | None`` providers
-        and new ``MarketDataProvider``s.
+        and new ``MarketDataProvider``s. A non-finite or non-positive
+        price is treated like ``None`` so the chain falls through.
         """
+        quote = self._fetch(provider, symbol)
+        if quote is not None and not _is_valid_price(quote.last):
+            logger.warning(
+                "provider %s returned invalid price %r for %s; skipping",
+                getattr(provider, "name", type(provider).__name__),
+                quote.last, symbol,
+            )
+            return None
+        return quote
+
+    def _fetch(
+        self,
+        provider: PriceProvider | MarketDataProvider,
+        symbol: str,
+    ) -> MarketQuote | None:
         # New-style provider: prefer get_quote when present.
         if isinstance(provider, MarketDataProvider):
             try:
@@ -234,8 +279,12 @@ class PriceFeed:
             return None
         if price is None:
             return None
+        try:
+            last = float(price)
+        except (TypeError, ValueError):
+            return None
         return MarketQuote(
-            last=float(price),
+            last=last,
             timestamp=datetime.now(),
             source=type(provider).__name__,
             is_real_time=False,
@@ -253,16 +302,30 @@ class PriceFeed:
         for provider in self.providers:
             quote = self._call_provider(provider, symbol)
             if quote is not None:
-                self.cache.update(symbol, quote.last)
-                self._short_cache.put(symbol, quote.last, quote.is_real_time)
+                self.cache.update(symbol, quote.last, self.exchange)
+                self._short_cache.put(
+                    symbol, quote.last, quote.is_real_time, self.exchange,
+                )
                 return quote
-        cached_quote = self.cache.get_quote(symbol)
+        cached_quote = self.cache.get_quote(symbol, self.exchange)
         if cached_quote is not None:
             return cached_quote
         raise PriceUnavailableError(
             f"Cannot fetch price for {symbol} — all providers failed "
             f"and no cached value is available",
         )
+
+
+def _nse_chain() -> list[PriceProvider | MarketDataProvider]:
+    return [YFinanceProvider("NS"), JugaadDataProvider()]
+
+
+def _bse_chain() -> list[PriceProvider | MarketDataProvider]:
+    # jugaad-data scrapes NSE only — it must not stand in for BSE.
+    return [YFinanceProvider("BO")]
+
+
+_DEFAULT_CHAINS = {"NSE": _nse_chain, "BSE": _bse_chain}
 
 
 # ``time`` is only used to keep the legacy import surface stable for any

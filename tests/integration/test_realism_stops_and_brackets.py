@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import pytest
 
 from papertrade_india import (
+    IndiaPaperBroker,
     InvalidOrderError,
     LimitOrderWatcher,
+    MarketClosedError,
+    OrderBookConfig,
     OrderStatus,
     OrderType,
+    SettlementConfig,
+    SettlementMode,
+    SlippageConfig,
 )
+from papertrade_india.infrastructure.clock import ReplayClock
+from papertrade_india.infrastructure.market_hours import IST
 
 # ── STOP_MARKET ──────────────────────────────────────────────────────
 
@@ -176,3 +186,139 @@ class TestBracket:
         all_orders = broker.get_orders(limit=10)
         children = [o for o in all_orders if o.parent_order_id == parent.id]
         assert all(c.status == OrderStatus.CANCELLED for c in children)
+
+
+class TestMarketEntryBracketFailure:
+    """A market-entry bracket whose entry cannot execute raises exactly
+    like a plain market order and leaves nothing behind."""
+
+    def test_buy_without_funds_raises_like_a_market_order(self, broker) -> None:
+        published = []
+        broker.events.subscribe(published.append)
+        # 1,000 x 2,500 is far more than the 1,000,000 of capital.
+        with pytest.raises(Exception) as plain:
+            broker.buy("RELIANCE", 1000)
+        with pytest.raises(type(plain.value)):
+            broker.buy("RELIANCE", 1000, order_type=OrderType.BRACKET,
+                       stop_price=2400.0, target_price=2600.0)
+        assert broker.get_orders(limit=10) == []
+        assert broker.get_positions() == []
+        assert broker.get_account().cash == pytest.approx(1_000_000)
+        assert broker.get_events(event_types=("order_submitted",)) == []
+        # Nothing from the rolled-back bracket is published later either.
+        broker.buy("RELIANCE", 1)
+        assert not any(e.payload.get("order_type") == "bracket"
+                       for e in published)
+
+    def test_sell_without_shares_raises_like_a_market_order(self, broker) -> None:
+        from papertrade_india import InsufficientSharesError
+
+        with pytest.raises(InsufficientSharesError):
+            broker.sell("RELIANCE", 5)
+        with pytest.raises(InsufficientSharesError):
+            broker.sell("RELIANCE", 5, order_type=OrderType.BRACKET,
+                        stop_price=2600.0, target_price=2400.0)
+        assert broker.get_orders(limit=10) == []
+        assert broker.verify_cash_invariant()
+
+    def test_successful_market_bracket_still_writes_parent_and_children(
+        self, broker,
+    ) -> None:
+        parent = broker.buy("RELIANCE", 5, order_type=OrderType.BRACKET,
+                            stop_price=2400.0, target_price=2600.0)
+        assert parent.status == OrderStatus.FILLED
+        kids = [o for o in broker.get_orders(limit=10)
+                if o.parent_order_id == parent.id]
+        assert {k.status for k in kids} == {OrderStatus.PENDING}
+        types = [e.event_type for e in reversed(broker.get_events(limit=20))]
+        assert types.index("order_submitted") < types.index("order_filled")
+        assert broker.verify_cash_invariant()
+
+
+# ── Market-entry bracket session rules ─────────────────────────
+
+
+def _session_broker(tmp_path, price_feed, at: datetime):
+    """Legacy-shaped broker with market-hours enforcement on a replay clock."""
+    clock = ReplayClock(at)
+    broker = IndiaPaperBroker(
+        initial_capital=1_000_000,
+        db_path=tmp_path / "bracket_session.db",
+        price_feed=price_feed,
+        enforce_market_hours=True,
+        enforce_fresh_prices=False,
+        clock=clock,
+        order_book_config=OrderBookConfig(enabled=False),
+        settlement_config=SettlementConfig(mode=SettlementMode.T_PLUS_0),
+        slippage_config=SlippageConfig(bps=0.0),
+    )
+    return broker, clock
+
+
+class TestMarketEntryBracketSession:
+    """A market-entry bracket follows the same session rules as a MARKET order."""
+
+    def test_after_hours_market_bracket_rejected(self, tmp_path, price_feed) -> None:
+        # Fri 2026-05-22 18:00 IST: a trading day, after the close.
+        broker, _ = _session_broker(
+            tmp_path, price_feed, datetime(2026, 5, 22, 18, 0, tzinfo=IST),
+        )
+        with pytest.raises(MarketClosedError):
+            broker.buy(
+                "RELIANCE", 5, order_type=OrderType.BRACKET,
+                stop_price=2400.00, target_price=2600.00,
+            )
+        # Nothing filled and nothing queued: same as a rejected MARKET.
+        assert broker.get_orders(limit=10) == []
+        assert broker.get_positions() == []
+
+    def test_pre_open_market_bracket_rejected(self, tmp_path, price_feed) -> None:
+        broker, _ = _session_broker(
+            tmp_path, price_feed, datetime(2026, 5, 22, 9, 2, tzinfo=IST),
+        )
+        with pytest.raises(MarketClosedError, match="pre_open"):
+            broker.buy(
+                "RELIANCE", 5, order_type=OrderType.BRACKET,
+                stop_price=2400.00, target_price=2600.00,
+            )
+        assert broker.get_orders(limit=10) == []
+
+    def test_regular_session_market_bracket_fills(self, tmp_path, price_feed) -> None:
+        broker, _ = _session_broker(
+            tmp_path, price_feed, datetime(2026, 5, 22, 11, 0, tzinfo=IST),
+        )
+        parent = broker.buy(
+            "RELIANCE", 5, order_type=OrderType.BRACKET,
+            stop_price=2400.00, target_price=2600.00,
+        )
+        assert parent.status == OrderStatus.FILLED
+        assert parent.filled_avg_price == 2500.0
+
+    def test_after_hours_limit_bracket_still_queues(self, tmp_path, price_feed) -> None:
+        # A LIMIT entry never executes at submission, so it may queue
+        # after hours exactly like a plain LIMIT order.
+        broker, _ = _session_broker(
+            tmp_path, price_feed, datetime(2026, 5, 22, 18, 0, tzinfo=IST),
+        )
+        parent = broker.buy(
+            "RELIANCE", 5, order_type=OrderType.BRACKET, limit_price=2495.00,
+            stop_price=2400.00, target_price=2600.00,
+        )
+        assert parent.status == OrderStatus.PENDING
+
+    def test_amo_market_bracket_queues_until_open(self, tmp_path, price_feed) -> None:
+        broker, clock = _session_broker(
+            tmp_path, price_feed, datetime(2026, 5, 22, 18, 0, tzinfo=IST),
+        )
+        parent = broker.buy(
+            "RELIANCE", 5, order_type=OrderType.BRACKET, time_in_force="AMO",
+            stop_price=2400.00, target_price=2600.00,
+        )
+        # Queued like a plain AMO market order, not filled after hours.
+        assert parent.status == OrderStatus.PENDING
+        assert broker.get_positions() == []
+
+        # Next session open: the AMO sweep fills the parent.
+        clock.set(datetime(2026, 5, 25, 9, 30, tzinfo=IST))
+        assert broker.fire_amo_orders() == 1
+        assert broker.get_order(parent.id).status == OrderStatus.FILLED

@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Iterable
 from datetime import date, datetime, time, timedelta
 from enum import Enum
 from pathlib import Path
@@ -60,6 +61,15 @@ PRE_OPEN_END = time(9, 8)
 POST_CLOSE_START = time(15, 40)
 POST_CLOSE_END = time(16, 0)
 
+# Bundled holiday JSON (``<venue>_holidays_<year>.json``). Read at
+# construction time, not bound as a default arg, so tests can repoint it.
+DEFAULT_HOLIDAYS_DIR = Path(__file__).resolve().parent.parent / "data"
+
+
+def _as_ist(dt: datetime) -> datetime:
+    """``dt`` in IST; a naive value is taken to be IST already."""
+    return dt.replace(tzinfo=IST) if dt.tzinfo is None else dt.astimezone(IST)
+
 
 class SessionPhase(str, Enum):
     """NSE session phases."""
@@ -71,7 +81,7 @@ class SessionPhase(str, Enum):
 
 
 class NSECalendar:
-    """NSE trading calendar.
+    """NSE/BSE trading calendar (one venue per instance).
 
     Holiday lists are loaded from JSON files in the ``data/`` directory
     (one per year). Loading is lazy-friendly: missing or malformed files
@@ -82,16 +92,31 @@ class NSECalendar:
     ----------
     holidays_dir:
         Override the default data directory (mostly used in tests).
+    holiday_provider:
+        Optional live source (e.g. ``UpstoxHolidayProvider``) whose
+        closures are added on top. Construct it with the same exchange.
+    exchange:
+        ``"NSE"`` (default) or ``"BSE"``. Selects
+        ``<exchange>_holidays_*.json``. Only NSE files are bundled today;
+        a BSE calendar with no ``bse_holidays_*.json`` falls back to the
+        NSE files (the equity segments normally close together) and logs
+        that it did. Supply BSE-only closures via ``holidays``,
+        ``holiday_provider`` or a ``bse_holidays_*.json`` file.
+    holidays:
+        Extra closure dates for this venue, added to whatever the files
+        and provider supply. Kept across :meth:`reload`.
     """
 
     def __init__(
         self,
         holidays_dir: Path | None = None,
         holiday_provider: UpstoxHolidayProvider | None = None,
+        exchange: str = "NSE",
+        holidays: Iterable[date] | None = None,
     ) -> None:
-        self.holidays_dir = (
-            holidays_dir or Path(__file__).resolve().parent.parent / "data"
-        )
+        self.holidays_dir = holidays_dir or DEFAULT_HOLIDAYS_DIR
+        self.exchange = str(getattr(exchange, "value", exchange)).upper()
+        self._extra_holidays: set[date] = set(holidays or ())
         self._holidays: set[date] = set()
         self._load_holidays()
         # Optional live source (Upstox published calendar). Augments the
@@ -107,6 +132,7 @@ class NSECalendar:
     # ── Loading ────────────────────────────────────────────────────────
 
     def _load_holidays(self) -> None:
+        self._holidays |= self._extra_holidays
         if not self.holidays_dir.exists():
             logger.warning(
                 "Holiday dir %s does not exist; no holidays loaded",
@@ -114,7 +140,16 @@ class NSECalendar:
             )
             return
 
-        for path in sorted(self.holidays_dir.glob("nse_holidays_*.json")):
+        paths = sorted(
+            self.holidays_dir.glob(f"{self.exchange.lower()}_holidays_*.json"),
+        )
+        if not paths and self.exchange != "NSE":
+            logger.info(
+                "No %s holiday files in %s; falling back to the NSE list",
+                self.exchange, self.holidays_dir,
+            )
+            paths = sorted(self.holidays_dir.glob("nse_holidays_*.json"))
+        for path in paths:
             try:
                 with open(path) as f:
                     data = json.load(f)
@@ -173,6 +208,35 @@ class NSECalendar:
         if POST_CLOSE_START <= t <= POST_CLOSE_END:
             return SessionPhase.POST_CLOSE
         return SessionPhase.CLOSED
+
+    def next_trading_day(self, d: date) -> date:
+        """The first trading day strictly after ``d``."""
+        candidate = d + timedelta(days=1)
+        for _ in range(30):  # bounded: a month of closures is not real
+            if self.is_trading_day(candidate):
+                return candidate
+            candidate += timedelta(days=1)
+        return candidate
+
+    def session_date_for(self, dt: datetime) -> date:
+        """The trading session an event at ``dt`` (IST) belongs to.
+
+        ``dt``'s own date when that is a trading day and ``dt`` is at or
+        before its close (15:30 IST); otherwise, after the close or on a
+        weekend or holiday, the next trading day. So an order placed
+        Friday evening, or on Saturday, belongs to Monday's session (or
+        the next trading day if Monday is a holiday). A naive ``dt`` is
+        read as IST.
+        """
+        dt = _as_ist(dt)
+        d = dt.date()
+        if self.is_trading_day(d) and dt.time() <= NSE_CLOSE:
+            return d
+        return self.next_trading_day(d)
+
+    def session_close(self, d: date) -> datetime:
+        """When the continuous session on ``d`` closes (15:30 IST)."""
+        return datetime.combine(d, NSE_CLOSE, tzinfo=IST)
 
     def next_open(self, dt: datetime | None = None) -> datetime:
         """Next datetime when the market opens (IST)."""

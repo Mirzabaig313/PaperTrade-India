@@ -125,6 +125,21 @@ class OrderBookSimulator:
         self.config = config or OrderBookConfig()
         # Per-symbol queue tracking: {(symbol, side, price): shares_ahead}.
         self._queue: dict[tuple[str, str, float], int] = {}
+        # (topic, symbol) pairs already reported by :meth:`note_once`.
+        self._noted: set[tuple[str, str]] = set()
+
+    def note_once(self, topic: str, symbol: str) -> bool:
+        """True the first time ``(topic, symbol)`` is seen by this simulator.
+
+        Lets book diagnostics that would repeat on every fill (for
+        example "no previous close, band not applied to the levels") be
+        logged once per symbol for the life of the broker.
+        """
+        key = (topic, symbol)
+        if key in self._noted:
+            return False
+        self._noted.add(key)
+        return True
 
     # ── Book synthesis ────────────────────────────────────────────────
 
@@ -194,11 +209,19 @@ class OrderBookSimulator:
         """Build a book from a provider's REAL depth ladder.
 
         Uses the actual ``(price, size)`` levels the provider gave us
-        (Upstox delivers 5). If an order can consume more than the real
-        depth, we extend past the deepest real level with a synthetic
-        geometric tail (seeded from the last real size, spaced one tick
-        apart) so large orders still fill with a modeled cost instead of
-        hitting a wall. Everything up to the real depth is ground truth.
+        (Upstox delivers 5). The book is extended past the deepest real
+        level with a synthetic geometric tail (seeded from the last real
+        size, spaced one tick apart) up to ``OrderBookConfig.levels``, so
+        orders larger than the real depth fill with a modeled cost.
+        ``levels`` at or below the real depth means no tail. Levels with
+        a non-positive price are dropped (providers pad empty levels);
+        the levels that remain, in the provider's order, come first, so
+        index ``< real level count`` is ground truth and the rest is the
+        tail. The tail is a price-impact model, not a quantity limit:
+        the broker prices a market order larger than real depth plus
+        tail by walking both and charging the excess at the last tail
+        level (see :meth:`walk_book`). Only a book with no tail at all
+        is treated as a hard limit on size.
         """
         cfg = self.config
 
@@ -231,12 +254,20 @@ class OrderBookSimulator:
         book: OrderBook,
         side: OrderSide,
         qty: int,
+        *,
+        extend_last_level: bool = False,
     ) -> MarketFill:
         """Consume size from the appropriate side until ``qty`` is filled.
 
         Returns a :class:`MarketFill`. If the book runs dry,
         ``fully_filled`` is False and ``filled_qty < qty``; the caller
         decides whether to retry or partial-fill the order.
+
+        ``extend_last_level``: for a book whose deepest levels are
+        modelled (a synthetic book or a synthetic tail), running dry is
+        not evidence that liquidity is missing. With this flag the
+        shares left after the last level are priced at that last
+        (worst) level and the fill is complete.
 
         Impact cost is reported in bps off the mid (positive cost on
         both sides — buys pay above mid, sells receive below).
@@ -255,6 +286,13 @@ class OrderBookSimulator:
             spent += level.price * take
             filled += take
             remaining -= take
+
+        if extend_last_level and remaining > 0 and levels:
+            worst = levels[-1].price
+            slices.append(FillSlice(price=worst, qty=remaining))
+            spent += worst * remaining
+            filled += remaining
+            remaining = 0
 
         # Almgren add-on for orders that try to clear more than ADV.
         # Caller-supplied ADV would let us scale, but the book already

@@ -48,6 +48,8 @@ import sqlite3
 from collections.abc import Callable
 from typing import TypeVar
 
+from .symbols import normalize_symbol
+
 logger = logging.getLogger(__name__)
 
 # Registry: version → migration function. Populated by the @migration decorator.
@@ -124,12 +126,15 @@ def _v2_realism_extensions(conn: sqlite3.Connection) -> None:
 
     Rebuild safety
     --------------
-    Foreign keys are deferred during the rebuild via
-    ``PRAGMA defer_foreign_keys=1`` so the in-flight rename doesn't
-    blow up cross-table FK references (``trades.order_id``,
-    ``cash_movements.order_id``, etc.). FK enforcement is restored at
-    the end. The whole thing runs inside the migration transaction so
-    a crash mid-rebuild rolls back cleanly.
+    ``run_migrations`` runs every migration with ``PRAGMA foreign_keys``
+    OFF. That matters here: with FKs on, ``DROP TABLE orders`` is an
+    implicit DELETE that cascades into ``trades`` and
+    ``idempotency_keys`` (``ON DELETE CASCADE``), and the
+    ``defer_foreign_keys`` below defers only the checks, not the
+    cascade. The runner verifies ``foreign_key_check`` before COMMIT and
+    restores the caller's FK setting afterwards. The whole thing runs
+    inside the migration transaction so a crash mid-rebuild rolls back
+    cleanly.
     """
     # --- symbols: tick + band (additive) -------------------------------------
     conn.execute("ALTER TABLE symbols ADD COLUMN tick_size REAL")
@@ -299,6 +304,221 @@ def _v4_watchlist(conn: sqlite3.Connection) -> None:
     )
 
 
+# ── Migration 005: stored symbols in normalized form ───────────────────
+
+
+# Tables whose ``symbol`` column carries no uniqueness: a plain UPDATE
+# can never collide. ``events.payload`` is JSON history and is left as
+# written.
+_V5_PLAIN_SYMBOL_TABLES = (
+    "orders", "trades", "cash_movements", "corporate_actions",
+    "pending_settlements",
+)
+
+
+@migration(5)
+def _v5_normalize_stored_symbols(conn: sqlite3.Connection) -> None:
+    """Rewrite every stored symbol to its normalized form
+    (:func:`normalize_symbol`: surrounding whitespace stripped,
+    upper-cased).
+
+    Builds before order submission normalized symbols could store
+    ``xyz`` or `` XYZ `` verbatim. Every reader now looks up ``XYZ``, so
+    such a position could not be sold and such a symbol-master row was
+    never found. DML only: no table, column or index changes, and no
+    column changes meaning.
+
+    Per table
+    ---------
+    - ``orders``, ``trades``, ``cash_movements`` (NULL symbols stay
+      NULL), ``corporate_actions``, ``pending_settlements``: plain
+      UPDATE. Nothing unique involves their symbol column.
+    - In the three tables below, a symbol with no colliding variant is
+      also renamed with a plain UPDATE; only real collisions merge.
+    - ``positions`` (unique on account + symbol): rows of one account
+      that normalize to the same symbol merge into one. ``qty`` is the
+      sum and ``avg_cost`` the quantity-weighted average, so
+      ``qty * avg_cost`` (the total cash spent, fees included) is
+      preserved; if the summed quantity is zero, the largest
+      ``avg_cost`` is kept to satisfy ``avg_cost > 0``. ``entry_date``
+      is the earliest; ``exchange`` comes from the row that already had
+      the canonical spelling, else from the largest quantity. Positions
+      carry no realized-P&L or per-product columns (realized P&L lives
+      on orders, trades and the account; the product is on orders), so
+      nothing else needs combining. Rows are never merged across
+      accounts.
+    - ``symbols`` (unique on symbol + exchange): one whole row is kept.
+      A delisted row wins over a listed one, so a case variant can never
+      re-list a symbol (earliest ``delisted_at`` if several are). Among
+      listed rows, the most complete wins: most non-NULL of ``name``,
+      ``isin``, ``tick_size``, ``daily_band_pct``, then a non-default
+      ``lot_size``. Ties go to the row already spelled canonically, then
+      the earliest ``added_at``.
+    - ``watchlist`` (unique on symbol): one row with the lowest
+      ``position`` (the user's earliest placement) and the earliest
+      ``added_at``.
+
+    Values that normalize to an empty string are left alone (there is
+    no name to give them). On a database that is already normalized the
+    migration reads each symbol column once and writes nothing.
+    """
+    def renames(table: str) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for (raw,) in conn.execute(
+            f"SELECT DISTINCT symbol FROM {table} WHERE symbol IS NOT NULL"
+        ).fetchall():
+            norm = normalize_symbol(raw)
+            if norm and norm != raw:
+                out[raw] = norm
+        return out
+
+    for table in _V5_PLAIN_SYMBOL_TABLES:
+        for raw, norm in renames(table).items():
+            conn.execute(
+                f"UPDATE {table} SET symbol = ? WHERE symbol = ?", (norm, raw),
+            )
+
+    _v5_merge_positions(conn, normalize_symbol, renames("positions"))
+    _v5_merge_symbols(conn, normalize_symbol, renames("symbols"))
+    _v5_merge_watchlist(conn, normalize_symbol, renames("watchlist"))
+
+
+def _v5_groups(
+    rows: list[tuple],
+    key: Callable[[tuple], tuple],
+) -> dict[tuple, list[tuple]]:
+    groups: dict[tuple, list[tuple]] = {}
+    for r in rows:
+        groups.setdefault(key(r), []).append(r)
+    return groups
+
+
+def _v5_merge_positions(
+    conn: sqlite3.Connection,
+    normalize: Callable[[str], str],
+    renames: dict[str, str],
+) -> None:
+    if not renames:
+        return
+    # Whole table, grouped in Python: an ``IN (...)`` list over every
+    # variant could exceed SQLite's bound-variable limit. Columns are
+    # read by position because the CLI's connection has no row factory.
+    rows = conn.execute(
+        "SELECT account_id, symbol, exchange, qty, avg_cost, entry_date "
+        "FROM positions",
+    ).fetchall()
+    for (account_id, norm), group in _v5_groups(
+        rows, lambda r: (r[0], normalize(r[1])),
+    ).items():
+        if not norm or all(r[1] == norm for r in group):
+            continue  # already canonical, or nothing to rename it to
+        if len(group) == 1:
+            conn.execute(
+                "UPDATE positions SET symbol = ? "
+                "WHERE account_id = ? AND symbol = ?",
+                (norm, account_id, group[0][1]),
+            )
+            continue
+        qty = sum(r[3] for r in group)
+        if qty > 0:
+            avg_cost = sum(r[3] * r[4] for r in group) / qty
+        else:
+            avg_cost = max(r[4] for r in group)
+        entry_date = min(r[5] for r in group)
+        canonical = [r for r in group if r[1] == norm]
+        exchange = (canonical or sorted(group, key=lambda r: -r[3]))[0][2]
+        conn.executemany(
+            "DELETE FROM positions WHERE account_id = ? AND symbol = ?",
+            [(account_id, r[1]) for r in group],
+        )
+        conn.execute(
+            "INSERT INTO positions "
+            "(account_id, symbol, exchange, qty, avg_cost, entry_date) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (account_id, norm, exchange, qty, avg_cost, entry_date),
+        )
+
+
+def _v5_merge_symbols(
+    conn: sqlite3.Connection,
+    normalize: Callable[[str], str],
+    renames: dict[str, str],
+) -> None:
+    if not renames:
+        return
+    cols = (
+        "symbol, exchange, name, isin, lot_size, delisted_at, added_at, "
+        "tick_size, daily_band_pct"
+    )
+    rows = conn.execute(f"SELECT {cols} FROM symbols").fetchall()
+
+    def rank(r: tuple, norm: str) -> tuple:
+        # Lower sorts first. Index map: 0 symbol, 1 exchange, 2 name,
+        # 3 isin, 4 lot_size, 5 delisted_at, 6 added_at, 7 tick_size,
+        # 8 daily_band_pct.
+        delisted = r[5] is not None
+        filled = sum(v is not None for v in (r[2], r[3], r[7], r[8]))
+        return (
+            0 if delisted else 1,
+            r[5] or "",  # earliest delisting among delisted rows
+            -filled,
+            0 if (r[4] or 1) != 1 else 1,
+            0 if r[0] == norm else 1,
+            r[6] or "",
+        )
+
+    for (norm, exchange), group in _v5_groups(
+        rows, lambda r: (normalize(r[0]), r[1]),
+    ).items():
+        if not norm or all(r[0] == norm for r in group):
+            continue
+        if len(group) == 1:
+            conn.execute(
+                "UPDATE symbols SET symbol = ? WHERE symbol = ? AND exchange = ?",
+                (norm, group[0][0], exchange),
+            )
+            continue
+        keep = min(group, key=lambda r: rank(r, norm))
+        conn.executemany(
+            "DELETE FROM symbols WHERE symbol = ? AND exchange = ?",
+            [(r[0], exchange) for r in group],
+        )
+        conn.execute(
+            f"INSERT INTO symbols ({cols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (norm, *keep[1:]),
+        )
+
+
+def _v5_merge_watchlist(
+    conn: sqlite3.Connection,
+    normalize: Callable[[str], str],
+    renames: dict[str, str],
+) -> None:
+    if not renames:
+        return
+    rows = conn.execute(
+        "SELECT symbol, position, added_at FROM watchlist",
+    ).fetchall()
+    for (norm,), group in _v5_groups(rows, lambda r: (normalize(r[0]),)).items():
+        if not norm or all(r[0] == norm for r in group):
+            continue
+        if len(group) == 1:
+            conn.execute(
+                "UPDATE watchlist SET symbol = ? WHERE symbol = ?",
+                (norm, group[0][0]),
+            )
+            continue
+        position = min(r[1] for r in group)
+        added_at = min(r[2] for r in group)
+        conn.executemany(
+            "DELETE FROM watchlist WHERE symbol = ?", [(r[0],) for r in group],
+        )
+        conn.execute(
+            "INSERT INTO watchlist (symbol, position, added_at) VALUES (?, ?, ?)",
+            (norm, position, added_at),
+        )
+
+
 # ── Public API ─────────────────────────────────────────────────────────
 
 
@@ -362,20 +582,86 @@ def run_migrations(conn: sqlite3.Connection) -> list[int]:
     if not pending:
         return []
 
-    for v in pending:
-        logger.info("Applying migration %d → %s", v, MIGRATIONS[v].__qualname__)
-        # Each migration runs in its own IMMEDIATE transaction so a
-        # failure leaves the previous state intact.
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            MIGRATIONS[v](conn)
-            _stamp_version(conn, v)
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-        conn.execute("COMMIT")
+    # Table rebuilds (v2 ``orders``, v3 ``corporate_actions``) DROP the old
+    # table, and with FKs on that DROP is an implicit DELETE which fires
+    # ON DELETE CASCADE into child tables — ``defer_foreign_keys`` only
+    # defers the *checks*, not the cascade actions. That wiped ``trades``
+    # and ``idempotency_keys`` on populated v1 upgrades. So enforcement is
+    # switched off for the run (it can only change outside a transaction)
+    # and integrity is verified with ``foreign_key_check`` before each
+    # COMMIT instead.
+    fk_was_on = _foreign_keys_on(conn)
+    if conn.in_transaction:
+        # The legacy stamp above opens an implicit transaction on
+        # connections in Python's default isolation mode (the CLI's), and
+        # the PRAGMA below would silently no-op inside it.
+        conn.commit()
+    conn.execute("PRAGMA foreign_keys = OFF")
+    if _foreign_keys_on(conn):
+        raise RuntimeError(
+            "Could not disable foreign-key enforcement for migrations "
+            "(a transaction is open); refusing to rebuild tables."
+        )
+    try:
+        for v in pending:
+            logger.info("Applying migration %d → %s", v, MIGRATIONS[v].__qualname__)
+            # Each migration runs in its own IMMEDIATE transaction so a
+            # failure leaves the previous state intact.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                before = _fk_violation_counts(conn)
+                MIGRATIONS[v](conn)
+                _stamp_version(conn, v)
+                _assert_no_new_fk_violations(conn, v, before)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            conn.execute("COMMIT")
+    finally:
+        if fk_was_on:
+            conn.execute("PRAGMA foreign_keys = ON")
 
     return pending
+
+
+def warn_if_trade_history_missing(
+    conn: sqlite3.Connection, account_id: str,
+) -> int:
+    """Log one WARNING if ``account_id`` has filled orders with no trade.
+
+    Builds before the foreign-key fix in :func:`run_migrations` deleted
+    ``trades`` (and ``idempotency_keys``) rows while keeping ``orders``
+    when they upgraded a first-version database. The rows cannot be
+    rebuilt from what remains, so the only remedy is a backup; this
+    check makes the damage visible instead of silent.
+
+    Read-only and never raises: any error is logged at DEBUG and the
+    function returns 0. Cost is one query whose two sides are each
+    bounded by the account's own rows through the
+    ``(account_id, ...)`` indexes on ``orders`` and ``trades`` (the
+    trade side is materialized once, not probed per order). Returns
+    the number of affected orders.
+    """
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM orders "
+            "WHERE account_id = ? AND filled_qty > 0 "
+            "AND id NOT IN (SELECT order_id FROM trades WHERE account_id = ?)",
+            (account_id, account_id),
+        ).fetchone()
+        missing = int(row[0]) if row else 0
+    except Exception as e:  # noqa: BLE001 — a diagnostic must not block opening
+        logger.debug("Trade-history check skipped for %s: %s", account_id, e)
+        return 0
+    if missing:
+        logger.warning(
+            "Account %r has %d filled order(s) with no trade rows: trade "
+            "history for those orders is missing (lost in an upgrade by an "
+            "older version of this package) and cannot be rebuilt. Restore "
+            "it from a backup taken before the upgrade.",
+            account_id, missing,
+        )
+    return missing
 
 
 # ── Internals ──────────────────────────────────────────────────────────
@@ -422,6 +708,43 @@ def _stamp_version(conn: sqlite3.Connection, version: int) -> None:
         "INSERT OR IGNORE INTO schema_version (version) VALUES (?)",
         (version,),
     )
+
+
+def _foreign_keys_on(conn: sqlite3.Connection) -> bool:
+    return bool(conn.execute("PRAGMA foreign_keys").fetchone()[0])
+
+
+def _fk_violation_counts(conn: sqlite3.Connection) -> dict[tuple[str, str], int]:
+    """Count ``foreign_key_check`` rows per (child table, parent table).
+
+    Counted rather than compared row-by-row because a rebuilt child
+    table may renumber its rowids.
+    """
+    counts: dict[tuple[str, str], int] = {}
+    for row in conn.execute("PRAGMA foreign_key_check").fetchall():
+        key = (row[0], row[2])
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _assert_no_new_fk_violations(
+    conn: sqlite3.Connection,
+    version: int,
+    before: dict[tuple[str, str], int],
+) -> None:
+    """Raise if migration ``version`` introduced FK violations.
+
+    Violations already present before the migration (an old orphan row)
+    are tolerated so a damaged file can still be opened; they are
+    neither repaired nor deleted here.
+    """
+    after = _fk_violation_counts(conn)
+    new = {k: n for k, n in after.items() if n > before.get(k, 0)}
+    if new:
+        raise RuntimeError(
+            f"Migration {version} would introduce foreign-key violations "
+            f"{new}; rolled back."
+        )
 
 
 def _looks_like_legacy_v1(conn: sqlite3.Connection) -> bool:

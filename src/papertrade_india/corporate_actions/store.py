@@ -30,6 +30,10 @@ What we don't model
 Schema-wise, ``action_type`` accepts 'split', 'dividend', 'bonus',
 'rights', plus 'merger' and 'spinoff' as forward-compatible
 placeholders (no broker methods yet).
+
+Every writer and reader here normalizes ``symbol`` (stripped,
+upper-cased), the form orders and positions store, so an action typed
+as ``" xyz "`` is recorded and listed under ``XYZ``.
 """
 
 from __future__ import annotations
@@ -39,6 +43,8 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from fractions import Fraction
+
+from ..infrastructure.symbols import normalize_symbol
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS corporate_actions (
@@ -155,6 +161,7 @@ def record_rights(
     user opts in. Skipping is the default — the rights then lapse
     (no position change).
     """
+    symbol = normalize_symbol(symbol)
     action_id = uuid.uuid4().hex[:12]
     conn.execute(
         "INSERT INTO corporate_actions "
@@ -180,6 +187,7 @@ def _record_ratio_action(
     applied_at_iso: str,
     notes: str | None,
 ) -> str:
+    symbol = normalize_symbol(symbol)
     action_id = uuid.uuid4().hex[:12]
     conn.execute(
         "INSERT INTO corporate_actions "
@@ -204,6 +212,7 @@ def record_dividend(
     applied_at_iso: str,
     notes: str | None = None,
 ) -> str:
+    symbol = normalize_symbol(symbol)
     action_id = uuid.uuid4().hex[:12]
     conn.execute(
         "INSERT INTO corporate_actions "
@@ -218,11 +227,30 @@ def record_dividend(
     return action_id
 
 
+def last_trade_rowid(conn: sqlite3.Connection, account_id: str) -> int:
+    """Highest ``trades`` rowid of ``account_id`` right now (0 when none).
+
+    A split or bonus records it in its ``corporate_action`` event, read
+    in the same transaction that rescales the position: the account's
+    trades at or below it are exactly the ones the action rescaled, so
+    the intraday replay can order the action against trades by commit
+    order rather than by timestamp (a frozen replay clock gives a trade
+    and a split the same one).
+    """
+    row = conn.execute(
+        "SELECT COALESCE(MAX(rowid), 0) AS mark FROM trades "
+        "WHERE account_id = ?",
+        (account_id,),
+    ).fetchone()
+    return int(row["mark"])
+
+
 def list_for_symbol(
     conn: sqlite3.Connection,
     symbol: str,
     limit: int = 100,
 ) -> list[CorporateAction]:
+    symbol = normalize_symbol(symbol)
     rows = conn.execute(
         "SELECT id, symbol, exchange, action_type, ratio_num, ratio_den, "
         "amount_per_share, ex_date, notes, applied_at "

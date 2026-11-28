@@ -15,7 +15,9 @@ security id. Supply one of:
   - a ``resolve`` callable ``(symbol, segment) -> security_id | None``.
 
 When a symbol can't be resolved we return ``None`` (treated as "unknown
-symbol" by the fallback chain) rather than raising.
+symbol" by the fallback chain) rather than raising. A resolver that
+raises :class:`ProviderError` (its instrument master is unreachable) is
+an outage, and that error propagates.
 
 Auth
 ----
@@ -137,7 +139,11 @@ class DhanProvider(MarketDataProvider):
         if self._resolve is not None:
             try:
                 return self._resolve(sym, self._segment)
-            except Exception as e:  # noqa: BLE001
+            except ProviderError:
+                # A resolver outage is a provider failure, not "unknown
+                # symbol": let it propagate so the feed falls back.
+                raise
+            except Exception as e:  # noqa: BLE001 — a user resolver's own bug reads as unresolved
                 logger.debug("dhan resolve failed for %s: %s", sym, e)
                 return None
         return None
@@ -161,6 +167,15 @@ class DhanProvider(MarketDataProvider):
         except Exception as e:  # noqa: BLE001
             raise ProviderError(f"dhan quote failed for {symbol}: {e}") from e
 
+        if not isinstance(resp, dict):
+            raise ProviderError(f"dhan returned an unexpected response for {symbol}")
+        status = resp.get("status")
+        if status is not None and str(status).lower() != "success":
+            # The dhanhq client returns its errors (network, rate limit,
+            # auth) as a payload with a failure status instead of raising.
+            raise ProviderError(
+                f"dhan quote {status} for {symbol}: {resp.get('remarks')}",
+            )
         data = _extract(resp, self._segment, str(security_id))
         if not data:
             return None
@@ -189,6 +204,8 @@ class DhanProvider(MarketDataProvider):
             volume=_i(data.get("volume")),
             source="dhan",
             is_real_time=True,
+            bids=_ladder(data, "buy"),
+            asks=_ladder(data, "sell"),
         )
 
 
@@ -223,6 +240,29 @@ def _best(data: dict, side: str) -> tuple[float | None, int | None]:
         return (None, None)
     top = levels[0] or {}
     return (_f(top.get("price")), _i(top.get("quantity")))
+
+
+def _ladder(data: dict, side: str) -> tuple[tuple[float, int], ...] | None:
+    """All depth levels for ``side`` as best-first ``(price, size)`` pairs.
+
+    Reads the same ``depth.buy`` / ``depth.sell`` ``{price, quantity}``
+    entries as :func:`_best` (up to 5 levels). Returns ``None`` when depth
+    is absent so the book simulator falls back to synthesis. Mirrors the
+    Upstox parser so every broker feed fills ``MarketQuote.bids/asks``
+    the same way.
+    """
+    depth = data.get("depth") or {}
+    levels = depth.get(side) or []
+    out: list[tuple[float, int]] = []
+    for lvl in levels:
+        price = _f((lvl or {}).get("price"))
+        qty = _i((lvl or {}).get("quantity"))
+        # Skip padding levels with no real liquidity (zero/blank price or
+        # size) so has_depth reflects genuine depth.
+        if price is None or not qty:
+            continue
+        out.append((price, qty))
+    return tuple(out) or None
 
 
 def _parse_ts(value: object) -> datetime | None:

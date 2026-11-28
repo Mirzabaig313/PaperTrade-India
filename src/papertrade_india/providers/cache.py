@@ -27,6 +27,15 @@ from .base import (
 )
 
 
+def _key(symbol: str, exchange: str | None) -> str:
+    """Cache key. With a venue, ``"BSE:X"`` never collides with ``"NSE:X"``.
+
+    ``exchange=None`` keeps the legacy bare-symbol key so existing
+    callers of ``update("X", ...)`` / ``get_price("X")`` are unaffected.
+    """
+    return f"{exchange.upper()}:{symbol}" if exchange else symbol
+
+
 class InMemoryShortCache:
     """Tiny TTL cache for the (provider→quote) hot path.
 
@@ -46,10 +55,12 @@ class InMemoryShortCache:
     def ttl_seconds(self) -> float:
         return self._ttl
 
-    def get(self, symbol: str) -> tuple[float, float, bool] | None:
+    def get(
+        self, symbol: str, exchange: str | None = None,
+    ) -> tuple[float, float, bool] | None:
         """Return ``(price, wall_t, is_real_time)`` if fresh, else ``None``."""
         with self._lock:
-            entry = self._data.get(symbol)
+            entry = self._data.get(_key(symbol, exchange))
             if entry is None:
                 return None
             price, t, is_real_time = entry
@@ -57,7 +68,13 @@ class InMemoryShortCache:
                 return None
             return price, t, is_real_time
 
-    def put(self, symbol: str, price: float, is_real_time: bool = True) -> None:
+    def put(
+        self,
+        symbol: str,
+        price: float,
+        is_real_time: bool = True,
+        exchange: str | None = None,
+    ) -> None:
         """Store the latest price + its real-time provenance.
 
         ``is_real_time`` is carried so a cache hit can't launder a
@@ -65,7 +82,7 @@ class InMemoryShortCache:
         broker's ``enforce_real_time`` guard).
         """
         with self._lock:
-            self._data[symbol] = (price, time.time(), is_real_time)
+            self._data[_key(symbol, exchange)] = (price, time.time(), is_real_time)
 
     def clear(self) -> None:
         """Drop everything (test helper)."""
@@ -109,19 +126,25 @@ class CachedLastKnownProvider(MarketDataProvider):
 
     # ── Lifecycle ─────────────────────────────────────────────────────
 
-    def update(self, symbol: str, price: float) -> None:
-        """Record a fresh observation."""
+    def update(
+        self, symbol: str, price: float, exchange: str | None = None,
+    ) -> None:
+        """Record a fresh observation (scoped to ``exchange`` when given)."""
         with self._lock:
-            self._cache[symbol] = (float(price), datetime.now())
+            self._cache[_key(symbol, exchange)] = (float(price), datetime.now())
 
-    def get_price(self, symbol: str) -> float | None:
-        entry = self.get_entry(symbol)
+    def get_price(
+        self, symbol: str, exchange: str | None = None,
+    ) -> float | None:
+        entry = self.get_entry(symbol, exchange)
         return entry[0] if entry is not None else None
 
-    def get_entry(self, symbol: str) -> tuple[float, datetime] | None:
+    def get_entry(
+        self, symbol: str, exchange: str | None = None,
+    ) -> tuple[float, datetime] | None:
         """Return ``(price, fetched_at)`` if fresh enough, else ``None``."""
         with self._lock:
-            entry = self._cache.get(symbol)
+            entry = self._cache.get(_key(symbol, exchange))
             if entry is None:
                 return None
             price, fetched_at = entry
@@ -129,8 +152,10 @@ class CachedLastKnownProvider(MarketDataProvider):
                 return None
             return price, fetched_at
 
-    def get_quote(self, symbol: str) -> MarketQuote | None:
-        entry = self.get_entry(symbol)
+    def get_quote(
+        self, symbol: str, exchange: str | None = None,
+    ) -> MarketQuote | None:
+        entry = self.get_entry(symbol, exchange)
         if entry is None:
             return None
         price, fetched_at = entry

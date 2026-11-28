@@ -138,7 +138,9 @@ class KiteProvider(MarketDataProvider):
             # so the fallback chain can try the next provider.
             raise ProviderError(f"kite quote failed for {symbol}: {e}") from e
 
-        data = resp.get(instrument) if isinstance(resp, dict) else None
+        if not isinstance(resp, dict):
+            raise ProviderError(f"kite returned an unexpected response for {symbol}")
+        data = resp.get(instrument)
         if not data:
             return None  # genuinely unknown symbol
 
@@ -166,6 +168,8 @@ class KiteProvider(MarketDataProvider):
             volume=_i(data.get("volume")),
             source="kite",
             is_real_time=True,
+            bids=_ladder(data, "buy"),
+            asks=_ladder(data, "sell"),
         )
 
 
@@ -185,6 +189,29 @@ def _best(data: dict, side: str) -> tuple[float | None, int | None]:
         return (None, None)
     top = levels[0] or {}
     return (_f(top.get("price")), _i(top.get("quantity")))
+
+
+def _ladder(data: dict, side: str) -> tuple[tuple[float, int], ...] | None:
+    """All depth levels for ``side`` as best-first ``(price, size)`` pairs.
+
+    Reads the same ``depth.buy`` / ``depth.sell`` ``{price, quantity}``
+    entries as :func:`_best` (up to 5 levels). Returns ``None`` when depth
+    is absent so the book simulator falls back to synthesis. Mirrors the
+    Upstox parser so every broker feed fills ``MarketQuote.bids/asks``
+    the same way.
+    """
+    depth = data.get("depth") or {}
+    levels = depth.get(side) or []
+    out: list[tuple[float, int]] = []
+    for lvl in levels:
+        price = _f((lvl or {}).get("price"))
+        qty = _i((lvl or {}).get("quantity"))
+        # Skip padding levels with no real liquidity (zero/blank price or
+        # size) so has_depth reflects genuine depth.
+        if price is None or not qty:
+            continue
+        out.append((price, qty))
+    return tuple(out) or None
 
 
 def _parse_ts(value: object) -> datetime | None:

@@ -15,7 +15,8 @@ import os
 import urllib.parse
 import urllib.request
 from datetime import datetime
-from urllib.error import HTTPError, URLError
+from http.client import HTTPException
+from urllib.error import HTTPError
 
 from .base import (
     MarketDataProvider,
@@ -79,13 +80,15 @@ class FinnhubProvider(MarketDataProvider):
             if e.code in (401, 403):
                 raise ProviderError(f"finnhub auth failed (HTTP {e.code})") from e
             raise ProviderError(f"finnhub HTTP {e.code}") from e
-        except (URLError, TimeoutError) as e:
+        except (OSError, HTTPException) as e:  # URLError, timeouts, resets, truncated reads
             raise ProviderError(f"finnhub fetch failed: {e}") from e
 
         try:
             data = json.loads(body)
         except json.JSONDecodeError as e:
             raise ProviderError(f"finnhub non-JSON: {body[:200]}") from e
+        if not isinstance(data, dict):
+            raise ProviderError(f"finnhub returned an unexpected body: {body[:200]}")
 
         # Finnhub returns ``{"c": 0, ...}`` for unknown symbols.
         try:

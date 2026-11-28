@@ -12,7 +12,14 @@ for equity *delivery* in 2026:
 - GST: 18% on (brokerage + exchange charges)
 - SEBI turnover charges: ₹10 per crore
 - Stamp duty: 0.015% on buy only
-- DP charge: ₹13.5 per sell order
+- DP charge: ₹13.5 per DELIVERY sell order (none on intraday)
+
+Per-order vs per-turnover: DP, ``brokerage_flat`` and the
+``brokerage_max`` cap are per *order*; every other component scales
+with turnover. :meth:`IndianFeeEngine.calculate` prices one order (or
+one order's cumulative fills), so a partially filled order must be
+charged ``calculate(cumulative) - fees already paid`` per slice, not
+``calculate(slice)``, or the flat parts are charged once per slice.
 
 References used (paraphrased and rephrased for compliance with licensing):
 public Indian broker fee structures from Zerodha, Upstox, Groww and Angel
@@ -27,7 +34,7 @@ from dataclasses import dataclass, field
 from datetime import date  # noqa: F401 — used in FeeSchedule type hints
 from decimal import ROUND_HALF_UP, Decimal
 
-from ..domain.models import Exchange, OrderSide
+from ..domain.models import Exchange, OrderSide, ProductType
 
 
 @dataclass(frozen=True)
@@ -79,9 +86,10 @@ class FeeConfig:
     sebi_charges_pct: float = 0.000001   # ₹10 per crore
     stamp_duty_pct: float = 0.00015      # 0.015% on buy only
 
-    # DP charge: in reality ~₹13.5–20 per scrip per day on sells. We apply
-    # it per sell order in the simulator (very slightly conservative if a
-    # user sells the same symbol multiple times in one day).
+    # DP charge: in reality ~₹13.5–20 per scrip per day on delivery sells.
+    # We apply it once per delivery sell order however many fills it has
+    # (very slightly conservative if a user sells the same symbol several
+    # times in one day). Intraday sells never touch the demat: no DP.
     dp_charge_per_sell: float = 13.5
 
 
@@ -146,8 +154,17 @@ class IndianFeeEngine:
         qty: float,
         price: float,
         exchange: Exchange,
+        product_type: ProductType = ProductType.DELIVERY,
     ) -> FeeBreakdown:
-        """Compute the full fee breakdown for an executed leg."""
+        """Compute the full fee breakdown for one order of ``qty`` shares.
+
+        Per-order components (DP, ``brokerage_flat``, the
+        ``brokerage_max`` cap) are charged once for the call, so for a
+        partially filled order pass the cumulative filled qty and its
+        average price and charge the difference from fees already paid.
+        ``product_type`` only affects DP, which INTRADAY sells do not
+        pay; model other intraday rates with an intraday ``FeeConfig``.
+        """
         if qty <= 0 or price <= 0:
             # Zero-fee, zero-everything — keeps callers from special-casing.
             zero = _round_paise(0.0)
@@ -191,9 +208,11 @@ class IndianFeeEngine:
             turnover * cfg.stamp_duty_pct if side == OrderSide.BUY else 0.0
         )
 
-        # DP charge applies to sells only.
+        # DP charge applies to delivery sells only.
         dp_charges = (
-            cfg.dp_charge_per_sell if side == OrderSide.SELL else 0.0
+            cfg.dp_charge_per_sell
+            if side == OrderSide.SELL and product_type == ProductType.DELIVERY
+            else 0.0
         )
 
         total = (

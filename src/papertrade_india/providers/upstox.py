@@ -29,12 +29,14 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from datetime import datetime
-from urllib.error import HTTPError, URLError
+from http.client import HTTPException
+from urllib.error import HTTPError
 
 from .base import (
     MarketDataProvider,
@@ -143,6 +145,15 @@ class UpstoxProvider(MarketDataProvider):
                 symbol,
             )
             return None
+        key_segment, sep, _ = instrument_key.partition("|")
+        if sep and key_segment.upper() != self._segment:
+            # Wrong-venue key (e.g. NSE_EQ on a BSE provider): its price
+            # would be the other exchange's, so treat the symbol as unknown.
+            logger.warning(
+                "upstox: %s resolved to %s, not a %s key; skipping",
+                symbol, instrument_key, self._segment,
+            )
+            return None
 
         params = urllib.parse.urlencode({"instrument_key": instrument_key})
         url = f"{_BASE}/market-quote/quotes?{params}"
@@ -165,15 +176,20 @@ class UpstoxProvider(MarketDataProvider):
             if e.code in (401, 403):
                 raise ProviderError(f"upstox auth failed (HTTP {e.code})") from e
             raise ProviderError(f"upstox HTTP {e.code}") from e
-        except (URLError, TimeoutError) as e:
+        except (OSError, HTTPException) as e:  # URLError, timeouts, resets, truncated reads
             raise ProviderError(f"upstox fetch failed: {e}") from e
 
         try:
             payload = json.loads(body)
         except json.JSONDecodeError as e:
             raise ProviderError("upstox returned non-JSON response") from e
+        if not isinstance(payload, dict):
+            raise ProviderError("upstox returned an unexpected response body")
+        status = payload.get("status")
+        if status is not None and str(status).lower() != "success":
+            raise ProviderError(f"upstox quote {status}: {payload.get('errors')}")
 
-        data = _extract(payload, instrument_key, symbol)
+        data = _extract(payload, instrument_key, symbol, segment=self._segment)
         if not data:
             return None
 
@@ -209,7 +225,12 @@ class UpstoxProvider(MarketDataProvider):
 # ── Parse helpers ─────────────────────────────────────────────────────
 
 
-def _extract(payload: object, instrument_key: str, symbol: str) -> dict | None:
+def _extract(
+    payload: object,
+    instrument_key: str,
+    symbol: str,
+    segment: str | None = None,
+) -> dict | None:
     """Pull the per-instrument block out of the Upstox response.
 
     Upstox responds with ``{"status": "success", "data": {"<KEY>":
@@ -217,6 +238,10 @@ def _extract(payload: object, instrument_key: str, symbol: str) -> dict | None:
     ``"NSE_EQ:RELIANCE"``) rather than the raw instrument key. We accept
     any single-entry data block, then fall back to matching by the
     instrument key or symbol suffix.
+
+    When ``segment`` is given (``"BSE_EQ"``), a block keyed to another
+    segment (``"NSE_EQ:X"``) is never accepted for that request, so a
+    BSE quote cannot silently come back with the NSE price.
     """
     if not isinstance(payload, dict):
         return None
@@ -228,8 +253,18 @@ def _extract(payload: object, instrument_key: str, symbol: str) -> dict | None:
         return data[instrument_key]
     # Match by trailing symbol (``NSE_EQ:RELIANCE``).
     sym = symbol.upper()
+    seg = segment.upper() if segment else None
+
+    def _other_venue(key_up: str) -> bool:
+        return seg is not None and ":" in key_up and not key_up.startswith(f"{seg}:")
+
     for key, block in data.items():
-        if isinstance(block, dict) and key.upper().endswith(f":{sym}"):
+        key_up = key.upper()
+        if (
+            isinstance(block, dict)
+            and key_up.endswith(f":{sym}")
+            and not _other_venue(key_up)
+        ):
             return block
     # Single-entry response: accept the only block, but only when it
     # doesn't positively contradict the requested symbol (guards against
@@ -241,6 +276,8 @@ def _extract(payload: object, instrument_key: str, symbol: str) -> dict | None:
         key_up = only_key.upper()
         if ":" in key_up and not key_up.endswith(f":{sym}"):
             return None  # names a different symbol
+        if _other_venue(key_up):
+            return None  # names a different exchange segment
         return only
     return None
 
@@ -300,7 +337,7 @@ def _f(x: object) -> float | None:
         if x is None:
             return None
         v = float(x)
-        return v if v > 0 else None
+        return v if math.isfinite(v) and v > 0 else None
     except (TypeError, ValueError):
         return None
 

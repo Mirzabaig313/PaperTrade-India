@@ -22,7 +22,21 @@ class InsufficientSharesError(IndiaPaperBrokerError):
 
 
 class MarketClosedError(IndiaPaperBrokerError):
-    """Tried to submit a market order outside NSE trading hours."""
+    """Tried to submit an order that executes at market (a MARKET order or
+    a BRACKET without an entry limit) outside the REGULAR session."""
+
+
+class IntradayCutoffError(MarketClosedError):
+    """An INTRADAY buy would open intraday exposure after the square-off
+    cutoff (``SettlementConfig.auto_square_off_at``) of the running
+    session.
+
+    Raised at submission (nothing is written) and at fill time (the
+    order is left open, untouched, and as a DAY order expires at the
+    close). Intraday sells, which only close exposure, are not affected.
+    Subclasses :class:`MarketClosedError` so callers that already handle
+    session refusals handle this one too.
+    """
 
 
 class InvalidOrderError(IndiaPaperBrokerError):
@@ -60,6 +74,23 @@ class OrderNoLongerPending(IndiaPaperBrokerError):  # noqa: N818
     Naming: keeps the conditional read (``raise OrderNoLongerPending``)
     rather than a verbose ``OrderNoLongerPendingError``. The base class
     already carries the ``Error`` suffix.
+    """
+
+
+class OrderRejectedAtFill(OrderNoLongerPending):
+    """A queued order failed revalidation when it came to fill.
+
+    Raised by the fill paths (limit fills, stop / bracket legs, AMOs)
+    *after* the order has been committed to a terminal state with
+    ``rejection_reason`` set and an ``order_rejected`` event emitted:
+    ``REJECTED`` when nothing had filled yet, ``CANCELLED`` when earlier
+    slices had (those shares stay). The original ``RiskViolation``,
+    ``InsufficientFundsError`` or ``InsufficientSharesError`` is chained
+    as ``__cause__``.
+
+    Subclasses :class:`OrderNoLongerPending` so the watcher and the
+    pre-open auction skip the order exactly like one that was cancelled
+    under them.
     """
 
 
@@ -135,6 +166,29 @@ class PriceBandViolation(RiskViolation):
     the exchange per scrip. Orders that would cross the band freeze
     pending exchange action; here we reject pre-trade to keep the
     simulator deterministic.
+
+    Checked twice: against explicit limit / stop / target prices at
+    submission, and against the price an order actually executes at
+    (after book walk and slippage) on every fill path. A fill-time
+    refusal of a queued order leaves it pending for a later tick.
+    """
+
+
+class InsufficientLiquidityError(IndiaPaperBrokerError):
+    """The book cannot supply a market order under the configured model.
+
+    Raised before anything is written when the book is locked against
+    the order (bids but no asks for a buy, asks but no bids for a sell,
+    shown by a depth ladder or, without one, with the last price at the
+    band limit) or when real provider depth, with no synthetic tail
+    left inside the daily band, holds fewer shares than the order. A
+    synthetic book or tail never declines on size. Market orders fill all or
+    nothing, so the order is declined rather than over-reported as
+    filled. A queued order (AMO, triggered stop, bracket stop leg)
+    refused this way stays pending for a later tick.
+
+    Not a :class:`RiskViolation`: liquidity changes tick to tick, so it
+    must never take the permanent fill-time rejection path.
     """
 
 
@@ -181,3 +235,16 @@ class AMOWindowClosedError(IndiaPaperBrokerError):
     and ~08:58 IST the next morning. Submissions inside the regular
     session are rejected — they should be plain MARKET / LIMIT orders.
     """
+
+
+# Refusals of a queued order's fill (or of a square-off sale) that depend
+# on the market or the clock, not on the order: the order stays open and
+# a later attempt may succeed. The watcher logs these as one line and
+# retries; they are never a terminal fill-time rejection.
+RETRYABLE_FILL_REFUSALS: tuple[type[IndiaPaperBrokerError], ...] = (
+    PriceBandViolation,
+    InsufficientLiquidityError,
+    StalePriceRejected,
+    PriceUnavailableError,
+    IntradayCutoffError,
+)

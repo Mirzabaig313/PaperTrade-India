@@ -60,9 +60,12 @@ class NSEPythonProvider(MarketDataProvider):
             raise ProviderError(f"nsepython failed for {symbol}: {e}") from e
 
         if not isinstance(data, dict):
-            return None
+            raise ProviderError(f"nsepython returned an unexpected response for {symbol}")
         price_info = data.get("priceInfo") or {}
         if not price_info:
+            # An object with no price block is how an unknown symbol comes
+            # back, and the library offers no status to tell it from a
+            # partial or blocked reply, so this stays "unknown".
             return None
         try:
             last = float(price_info.get("lastPrice"))

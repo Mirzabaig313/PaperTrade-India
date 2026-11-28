@@ -104,6 +104,50 @@ def test_delisted_always_rejected(broker):
         sm.validate(conn, "OLD", Exchange.NSE)
 
 
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("variant", ["xyz", " XYZ ", "Xyz", "\tXYZ\n"])
+def test_delisted_verdict_ignores_case_and_whitespace(broker, strict, variant):
+    """Case or whitespace must not turn a delisted symbol into an
+    unknown one (lenient mode would otherwise wave it through)."""
+    sm = SymbolMaster(strict=strict)
+    with broker.persistence.transaction() as conn:
+        sm.upsert(conn, "XYZ", Exchange.NSE)
+        sm.delist(conn, "XYZ", Exchange.NSE)
+    with broker.persistence.read() as conn, pytest.raises(SymbolDelisted):
+        sm.validate(conn, variant, Exchange.NSE)
+
+
+def test_master_writes_and_reads_one_normalized_identity(broker):
+    """A symbol written in one spelling is the same row in another."""
+    sm = SymbolMaster()
+    with broker.persistence.transaction() as conn:
+        sm.upsert(conn, " abc ", Exchange.NSE, lot_size=5)
+        assert sm.delist(conn, "Abc", Exchange.NSE) is True
+    with broker.persistence.read() as conn:
+        e = sm.get(conn, "ABC", Exchange.NSE)
+        all_ = sm.list_all(conn, include_delisted=True)
+    assert e is not None
+    assert e.symbol == "ABC"
+    assert e.lot_size == 5
+    assert e.delisted_at is not None
+    assert [x.symbol for x in all_] == ["ABC"]
+    with broker.persistence.transaction() as conn:
+        assert sm.relist(conn, "abc", Exchange.NSE) is True
+    with broker.persistence.read() as conn:
+        assert sm.get(conn, " ABC", Exchange.NSE).delisted_at is None
+
+
+def test_lenient_mode_still_passes_unknown_case_variant(broker):
+    """Normalization must not change the verdict for a symbol the
+    master has never seen — lenient mode still lets it through."""
+    sm = SymbolMaster(strict=False)
+    with broker.persistence.transaction() as conn:
+        sm.upsert(conn, "XYZ", Exchange.NSE)
+        sm.delist(conn, "XYZ", Exchange.NSE)
+    with broker.persistence.read() as conn:
+        sm.validate(conn, " notregistered ", Exchange.NSE)  # no exception
+
+
 # ── Broker integration ───────────────────────────────────────────────
 
 
@@ -116,6 +160,22 @@ def test_broker_rejects_delisted_symbol(broker, stub_provider):
     stub_provider.set("DEAD", 100)
     with pytest.raises(SymbolDelisted):
         broker.buy("DEAD", 1)
+
+
+@pytest.mark.parametrize("variant", ["dead", " DEAD "])
+def test_broker_rejects_case_variant_of_delisted_symbol(
+    broker, stub_provider, variant,
+):
+    """A provider that resolves ``dead`` to DEAD must not let the
+    lenient master treat the variant as an unknown, tradeable symbol."""
+    sm = broker.symbol_master
+    with broker.persistence.transaction() as conn:
+        sm.upsert(conn, "DEAD", Exchange.NSE)
+        sm.delist(conn, "DEAD", Exchange.NSE)
+    stub_provider.set("DEAD", 100)
+    stub_provider.set(variant, 100)  # provider resolves the variant too
+    with pytest.raises(SymbolDelisted):
+        broker.buy(variant, 1)
 
 
 def test_broker_strict_mode_rejects_unknown(tmp_path, price_feed, stub_provider):
