@@ -887,6 +887,60 @@ def test_bracket_target_leg_after_a_partial_manual_sell_closes_the_rest(
     assert broker.verify_cash_invariant()
 
 
+def test_bracket_leg_is_capped_by_its_own_bracket_not_the_symbol(
+    tmp_path, price_feed, stub_provider,
+) -> None:
+    """Two intraday brackets on one symbol share its open intraday
+    balance (50 + 30). A leg of the 50-share bracket may fill at most
+    what its own bracket still holds (parent fill minus what both of its
+    legs sold), never the other bracket's shares, and is refused only
+    when its own bracket holds nothing."""
+    from dataclasses import replace
+
+    from papertrade_india import OrderSide, OrderStatus, OrderType
+    from papertrade_india.orders import state as _state
+
+    broker, clock, a = _settled_delivery_then_intraday_bracket(
+        tmp_path, price_feed, stub_provider,
+    )
+    b = broker.buy("RELIANCE", 30, order_type=OrderType.BRACKET,
+                   stop_price=2400.0, target_price=2600.0,
+                   product_type=ProductType.INTRADAY)
+    assert b.status == OrderStatus.FILLED
+    _, a_stop = _bracket_children(broker, a.id)
+    ctx = broker._ctx
+
+    with broker.persistence.read() as conn:
+        assert _state.intraday_open_qty(ctx, conn, "RELIANCE") == 80
+        # A leg asking for more than its bracket holds is shrunk to the
+        # bracket's 50, not the symbol's 80.
+        oversized = replace(a_stop, qty=80)
+        assert _state.bracket_exit_fill_qty(ctx, conn, oversized, 80) == 50
+        with pytest.raises(InsufficientSharesError):
+            _state.revalidate_fill(
+                ctx, conn, OrderSide.SELL, "RELIANCE", 80, 2390.0, 0.0,
+                ProductType.INTRADAY, order=oversized,
+            )
+
+    # A's target sells 20 of its 50: A's legs may now take 30 together.
+    with broker.persistence.transaction() as conn:
+        conn.execute("UPDATE orders SET filled_qty = 20 WHERE id = ?",
+                     (_bracket_children(broker, a.id)[0].id,))
+    with broker.persistence.read() as conn:
+        assert _state.bracket_exit_fill_qty(ctx, conn, a_stop, 50) == 30
+
+    # A's legs have sold all 50: B's 30 open shares are not A's to sell.
+    with broker.persistence.transaction() as conn:
+        conn.execute("UPDATE orders SET filled_qty = 50 WHERE id = ?",
+                     (_bracket_children(broker, a.id)[0].id,))
+    with broker.persistence.read() as conn, \
+            pytest.raises(InsufficientSharesError):
+        _state.revalidate_fill(
+            ctx, conn, OrderSide.SELL, "RELIANCE", 30, 2390.0, 0.0,
+            ProductType.INTRADAY, order=replace(a_stop, qty=30),
+        )
+
+
 def test_plain_intraday_sell_may_still_sell_settled_delivery_shares(
     tmp_path, price_feed, stub_provider,
 ) -> None:

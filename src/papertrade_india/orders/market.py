@@ -369,12 +369,13 @@ def fill_pending_market(
       :func:`orders.state.revalidate_fill` (for a buy, including the
       per-order notional cap at this fill price, which is what holds a
       buy stop or an AMO priced at submission below its fill; for an
-      INTRADAY bracket stop leg, the open intraday balance). Before
-      that, an INTRADAY bracket stop leg larger than the open intraday
-      balance (some of the bracket's shares were sold by hand) is
-      shrunk to the balance and filled at that size, its ``qty``
-      rewritten to match (:func:`orders.state.bracket_exit_fill_qty`);
-      only a leg with no intraday shares open is refused. A failure
+      INTRADAY bracket stop leg, what its own bracket still holds,
+      never more than the symbol's open intraday balance). Before
+      that, an INTRADAY bracket stop leg larger than that (some of the
+      bracket's shares were sold by hand) is shrunk to it and filled at
+      that size, its ``qty`` rewritten to match
+      (:func:`orders.state.bracket_exit_fill_qty`); only a leg whose
+      bracket has no intraday shares open is refused. A failure
       commits the order
       to a terminal state with ``rejection_reason`` (cancelling a bracket
       parent's children) and raises :class:`OrderRejectedAtFill` after
@@ -448,8 +449,8 @@ def _apply_pending_fill(
 ) -> None:
     """Write a validated full fill of a pending market order.
 
-    ``order.qty`` is written back too: a bracket exit leg shrunk to the
-    open intraday balance is recorded at the size it filled.
+    ``order.qty`` is written back too: a bracket exit leg shrunk to what
+    its bracket still holds is recorded at the size it filled.
     """
     conn.execute(
         "UPDATE orders SET status = ?, qty = ?, filled_qty = ?, "

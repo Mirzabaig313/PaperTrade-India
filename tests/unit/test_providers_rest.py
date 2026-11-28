@@ -250,6 +250,88 @@ def test_twelvedata_history_unknown_symbol_is_empty(
     ) == []
 
 
+_TD_EMPTY_RANGE = (
+    "No data is available on the specified dates. "
+    "Try setting different start/end dates."
+)
+
+
+@pytest.mark.parametrize("code", [400, "400"])
+def test_twelvedata_history_empty_range_is_empty(
+    monkeypatch: pytest.MonkeyPatch, code: object,
+) -> None:
+    # A valid symbol over dates with no bars comes back as an error payload
+    # (code 400) whose message says so; that is "no data", not a failure.
+    from datetime import date
+
+    body = json.dumps({"status": "error", "code": code, "message": _TD_EMPTY_RANGE})
+    _patch_body(monkeypatch, "twelvedata", body)
+    assert TwelveDataProvider(api_key="X").get_history(
+        "RELIANCE", date(2026, 5, 23), date(2026, 5, 24),
+    ) == []
+
+
+def test_twelvedata_empty_range_sent_as_http_400_is_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The same payload delivered with an HTTP 400 status reads the same way.
+    import io
+    from datetime import date
+    from urllib.error import HTTPError
+
+    body = json.dumps({"status": "error", "code": 400, "message": _TD_EMPTY_RANGE})
+
+    def _open(*_a: object, **_kw: object) -> _FakeResponse:
+        raise HTTPError("u", 400, "Bad Request", {}, io.BytesIO(body.encode()))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        "papertrade_india.providers.twelvedata.urllib.request.urlopen", _open,
+    )
+    assert TwelveDataProvider(api_key="X").get_history(
+        "RELIANCE", date(2026, 5, 23), date(2026, 5, 24),
+    ) == []
+
+
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        (401, "**apikey** parameter is incorrect or not specified."),
+        (403, "No data is available on your current plan."),
+        (429, "You have run out of API credits for the current minute."),
+        (500, "No data is available right now, internal error."),
+        (503, "Service unavailable."),
+        (400, "**interval** parameter is missing or incorrect."),
+        (None, "something unexpected"),
+    ],
+    ids=["auth", "plan-403", "rate-limit", "5xx-with-phrase", "503", "bad-param", "no-code"],
+)
+def test_twelvedata_failure_payloads_still_raise(
+    monkeypatch: pytest.MonkeyPatch, code: object, message: str,
+) -> None:
+    # Auth, rate limits and server errors raise even when the message
+    # happens to contain a "no data" phrase; an unrecognised 400 raises too.
+    body = json.dumps({"status": "error", "code": code, "message": message})
+    _patch_body(monkeypatch, "twelvedata", body)
+    with pytest.raises(ProviderError):
+        TwelveDataProvider(api_key="X").get_quote("RELIANCE")
+
+
+def test_twelvedata_http_error_without_no_data_body_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    from urllib.error import HTTPError
+
+    def _open(*_a: object, **_kw: object) -> _FakeResponse:
+        raise HTTPError("u", 400, "Bad Request", {}, io.BytesIO(b"<html>oops</html>"))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        "papertrade_india.providers.twelvedata.urllib.request.urlopen", _open,
+    )
+    with pytest.raises(ProviderError, match="HTTP 400"):
+        TwelveDataProvider(api_key="X").get_quote("RELIANCE")
+
+
 # ── Scraper libraries (stubbed) ──────────────────────────────────────
 
 
@@ -697,10 +779,14 @@ def test_bhavcopy_breaker_counts_5xx_not_404(monkeypatch: pytest.MonkeyPatch) ->
     failing = CircuitBreakerProvider(
         NSEBhavcopyProvider(max_lookback_days=2), failure_threshold=2,
     )
-    assert failing.get_quote("RELIANCE") is None
+    # The breaker re-raises the failure rather than turning it into
+    # "unknown symbol".
+    with pytest.raises(ProviderError, match="HTTP 503"):
+        failing.get_quote("RELIANCE")
     assert failing.health.total_failures == 1
     assert failing.health.state == "closed"
-    assert failing.get_quote("RELIANCE") is None
+    with pytest.raises(ProviderError, match="HTTP 503"):
+        failing.get_quote("RELIANCE")
     assert failing.health.total_failures == 2
     assert failing.health.state == "open"
 

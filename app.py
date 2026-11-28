@@ -41,18 +41,10 @@ _DEFAULT_WATCHLIST = ["RELIANCE", "TCS", "INFY", "HDFCBANK", "ICICIBANK"]
 # ── Env + broker construction ─────────────────────────────────────────
 
 def _load_env() -> None:
-    """Load KEY=VALUE pairs from the local .env (no python-dotenv dep)."""
-    env = _ROOT / ".env"
-    if not env.exists():
-        return
-    for line in env.read_text().splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, val = line.partition("=")
-        key = key.strip()
-        if key and key not in os.environ:
-            os.environ[key] = val.strip().strip('"').strip("'")
+    """Load KEY=VALUE pairs from the .env next to this file."""
+    from papertrade_india import load_env
+
+    load_env(_ROOT / ".env")
 
 
 def make_broker():

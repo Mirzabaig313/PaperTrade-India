@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
+from datetime import date
 
 from ..domain.models import OrderSide
 from ..domain.rules.tick_lot_band import round_to_tick
@@ -127,6 +128,9 @@ class OrderBookSimulator:
         self._queue: dict[tuple[str, str, float], int] = {}
         # (topic, symbol) pairs already reported by :meth:`note_once`.
         self._noted: set[tuple[str, str]] = set()
+        # (symbol, exchange) -> (trading session, previous close) last
+        # seen in a quote; see :meth:`remember_prev_close`.
+        self._prev_close: dict[tuple[str, str], tuple[date, float]] = {}
 
     def note_once(self, topic: str, symbol: str) -> bool:
         """True the first time ``(topic, symbol)`` is seen by this simulator.
@@ -140,6 +144,33 @@ class OrderBookSimulator:
             return False
         self._noted.add(key)
         return True
+
+    def remember_prev_close(
+        self, symbol: str, exchange: str, session: date, value: float,
+    ) -> None:
+        """Record the previous close a quote for ``symbol`` carried during
+        trading session ``session``.
+
+        In memory only, for the life of this simulator (one per broker):
+        it is the band-check fallback for a later quote of the same
+        session that arrives without a previous close
+        (:meth:`recalled_prev_close`). Never persisted, never fetched.
+        """
+        self._prev_close[(symbol, exchange)] = (session, value)
+
+    def recalled_prev_close(
+        self, symbol: str, exchange: str, session: date,
+    ) -> float | None:
+        """The previous close remembered for ``symbol`` in ``session``.
+
+        ``None`` when none was seen, or only on a different session: a
+        close remembered on an earlier trading day describes that day's
+        band, not this one's, and must never reject an order.
+        """
+        entry = self._prev_close.get((symbol, exchange))
+        if entry is None or entry[0] != session:
+            return None
+        return entry[1]
 
     # ── Book synthesis ────────────────────────────────────────────────
 

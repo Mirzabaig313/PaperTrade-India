@@ -177,12 +177,12 @@ def fill(
     cash (:func:`orders.state.revalidate_fill`: for buys the per-order
     notional cap on the whole order at this price, position caps and
     funds; for sells per-product sellable shares, and for an INTRADAY
-    bracket target leg the symbol's open intraday balance). Such a leg
-    whose slice is larger than the open intraday balance (some of the
-    bracket's shares were sold by hand) is first shrunk to that balance
-    and filled as its final slice, with the order's ``qty`` rewritten to
-    what it filled; it is refused only when no intraday shares are open
-    (see :func:`_open_slice`). On failure
+    bracket target leg what its own bracket still holds, never more
+    than the symbol's open intraday balance). Such a leg whose slice is
+    larger than that (some of the bracket's shares were sold by hand) is
+    first shrunk to it and filled as its final slice, with the order's
+    ``qty`` rewritten to what it filled; it is refused only when its
+    bracket has no intraday shares open (see :func:`_open_slice`). On failure
     the order is committed to a
     terminal state with ``rejection_reason`` (see
     :func:`orders.state.reject_at_fill`) and :class:`OrderRejectedAtFill`
@@ -330,9 +330,10 @@ def _open_slice(
 
     Returns ``(order, slice_qty, terminal)``. The slice is ``fill_qty``,
     or the whole remainder (terminal) when ``fill_qty`` is ``None`` or
-    covers it. An INTRADAY bracket exit leg is held to the open intraday
+    covers it. An INTRADAY bracket exit leg is held to what its own
+    bracket still holds, never more than the symbol's open intraday
     balance (:func:`orders.state.bracket_exit_fill_qty`): a slice larger
-    than that balance becomes a final slice of exactly the balance, and
+    than that becomes a final slice of exactly that much, and
     the returned order's ``qty`` is its filled quantity plus that slice,
     which :func:`_apply_slice` writes back, so the order ends FILLED for
     what it actually sold.

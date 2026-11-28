@@ -695,6 +695,106 @@ class TestWatcherRetryableRefusals:
         assert filled.filled_avg_price == pytest.approx(118.0)
 
 
+class TestRememberedPreviousClose:
+    """A quote without a previous close falls back to the last previous
+    close this broker saw for the symbol in the same trading session."""
+
+    @staticmethod
+    def _broker(tmp_path, provider, clock, name="memo.db"):
+        broker = IndiaPaperBroker(
+            initial_capital=1_000_000,
+            db_path=tmp_path / name,
+            price_feed=PriceFeed(providers=[provider],
+                                 short_cache_ttl_seconds=0),
+            enforce_market_hours=False,
+            clock=clock,
+            enforce_fresh_prices=False,
+            order_book_config=OrderBookConfig(enabled=True),
+            settlement_config=SettlementConfig(mode=SettlementMode.T_PLUS_0),
+            slippage_config=SlippageConfig(bps=0.0),
+            partial_fill_config=PartialFillConfig(enabled=False),
+            rejection_config=RejectionConfig(rate=0.0),
+            latency_config=LatencyConfig(submit_ms_mean=0.0),
+        )
+        _seed_symbol(broker, "X", tick_size=0.05, daily_band_pct=0.20)
+        _seed_symbol(broker, "Y", tick_size=0.05, daily_band_pct=0.20)
+        return broker
+
+    def test_market_order_checked_against_remembered_close(
+        self, tmp_path,
+    ) -> None:
+        provider = _QuoteProvider()
+        clock = ReplayClock(datetime(2026, 5, 25, 10, 0, tzinfo=IST))
+        broker = self._broker(tmp_path, provider, clock)
+        broker.buy("X", 1)  # sees prev close 100: band [80, 120]
+
+        provider.prev_close = None
+        provider.last = 125.0
+        clock.set(datetime(2026, 5, 25, 11, 0, tzinfo=IST))
+        with pytest.raises(PriceBandViolation):
+            broker.buy("X", 1)
+        provider.last = 110.0
+        assert broker.buy("X", 1).filled_qty == 1
+
+    def test_limit_price_checked_against_remembered_close(
+        self, tmp_path,
+    ) -> None:
+        provider = _QuoteProvider()
+        clock = ReplayClock(datetime(2026, 5, 25, 10, 0, tzinfo=IST))
+        broker = self._broker(tmp_path, provider, clock)
+        broker.buy("X", 1)
+
+        provider.prev_close = None
+        with pytest.raises(PriceBandViolation):
+            broker.buy("X", 1, order_type=OrderType.LIMIT, limit_price=130.0)
+
+    def test_symbol_never_seen_with_a_close_still_skips_the_band(
+        self, tmp_path,
+    ) -> None:
+        """Only X's close was seen; Y has none, so Y's band is skipped
+        (as is any symbol on a broker that never saw one)."""
+        provider = _QuoteProvider()
+        clock = ReplayClock(datetime(2026, 5, 25, 10, 0, tzinfo=IST))
+        broker = self._broker(tmp_path, provider, clock)
+        broker.buy("X", 1)
+
+        provider.prev_close = None
+        provider.last = 125.0
+        assert broker.buy("Y", 1).filled_qty == 1
+        fresh = self._broker(tmp_path, provider, clock, name="memo2.db")
+        assert fresh.buy("X", 1).filled_qty == 1
+
+    def test_close_remembered_on_an_earlier_session_is_not_used(
+        self, tmp_path,
+    ) -> None:
+        """Monday's previous close says nothing about Tuesday's band."""
+        provider = _QuoteProvider()
+        clock = ReplayClock(datetime(2026, 5, 25, 10, 0, tzinfo=IST))
+        broker = self._broker(tmp_path, provider, clock)
+        broker.buy("X", 1)
+
+        provider.prev_close = None
+        provider.last = 125.0
+        clock.set(datetime(2026, 5, 26, 10, 0, tzinfo=IST))
+        assert broker.buy("X", 1).filled_qty == 1
+
+    def test_close_seen_after_the_close_is_not_used_next_session(
+        self, tmp_path,
+    ) -> None:
+        """After 15:30 the calendar's session is already the next trading
+        day, whose band rests on today's close. A previous close seen on
+        Monday evening is not remembered for Tuesday."""
+        provider = _QuoteProvider()
+        clock = ReplayClock(datetime(2026, 5, 25, 15, 45, tzinfo=IST))
+        broker = self._broker(tmp_path, provider, clock)
+        broker.buy("X", 1)
+
+        provider.prev_close = None
+        provider.last = 125.0
+        clock.set(datetime(2026, 5, 26, 10, 0, tzinfo=IST))
+        assert broker.buy("X", 1).filled_qty == 1
+
+
 class TestUnregisteredSymbols:
     def test_falls_back_to_default_tick(self, broker) -> None:
         # No symbol master entry at all. Default tick = 0.05; price 2940.07

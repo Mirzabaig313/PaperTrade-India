@@ -237,13 +237,18 @@ The variable names are listed in [`.env.example`](.env.example) (e.g.
 `UPSTOX_ACCESS_TOKEN`, `FINNHUB_API_KEY`, `ALPHA_VANTAGE_API_KEY`,
 `DHAN_CLIENT_ID` / `DHAN_ACCESS_TOKEN`).
 
-**3. Use a `.env` file** — the library doesn't read `.env` automatically,
-so load it yourself with [python-dotenv](https://pypi.org/project/python-dotenv/):
+**3. Use a `.env` file** — copy [`.env.example`](.env.example) to `.env`
+in the folder you run from and fill in your keys. That's all: the library
+reads it when it is imported, so there is no code to add.
 
-```python
-from dotenv import load_dotenv
-load_dotenv()   # copy .env.example to .env and fill in your keys
+```bash
+cp .env.example .env      # then edit .env
+python your_script.py
 ```
+
+Only the variables listed in `.env.example` are read; anything else in the
+file is ignored. A variable already set in your shell wins over the file.
+Set `PAPERTRADE_INDIA_NO_DOTENV=1` to turn this off.
 
 ## Fee model
 

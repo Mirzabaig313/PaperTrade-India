@@ -10,6 +10,13 @@ Capabilities
 - LAST_PRICE, QUOTE (last/open/high/low/prev_close/volume + 52w hi/lo)
 - OHLCV_DAILY
 - DELAYED on free tier (real-time costs more)
+
+Errors
+------
+An unknown symbol (code 404) or a payload that clearly says no data is
+available for the requested dates answers empty (``None`` / ``[]``).
+Authentication, plan, rate-limit (429) and server errors, and any other
+error payload, raise :class:`ProviderError`.
 """
 
 from __future__ import annotations
@@ -35,6 +42,37 @@ from .base import (
 logger = logging.getLogger(__name__)
 
 _BASE = "https://api.twelvedata.com"
+
+# Lower-cased message fragments by which Twelve Data says "nothing to
+# return" for an otherwise valid request (e.g. a date range with no bars,
+# sent as code 400). Kept short on purpose: an error message that does not
+# clearly say "no data" is treated as a failure.
+_NO_DATA_PHRASES: tuple[str, ...] = (
+    "no data is available",
+)
+
+# Error codes that always mean the call failed, whatever the message says:
+# bad or missing key, plan restrictions, rate limit.
+_ALWAYS_FAIL_CODES = frozenset({401, 403, 429})
+
+
+def _is_no_data_error(payload: dict) -> bool:
+    """True when an error payload means "no data", not a failed call.
+
+    Code 404 (unknown symbol) is "no data". Otherwise only a message that
+    contains one of :data:`_NO_DATA_PHRASES` counts, and never for an
+    auth, plan, rate-limit or server-error code. When in doubt, False.
+    """
+    try:
+        code = int(payload.get("code"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        code = None
+    if code is None or code in _ALWAYS_FAIL_CODES or code >= 500:
+        return False
+    if code == 404:
+        return True
+    message = str(payload.get("message") or "").lower()
+    return any(phrase in message for phrase in _NO_DATA_PHRASES)
 
 
 class TwelveDataProvider(MarketDataProvider):
@@ -83,6 +121,10 @@ class TwelveDataProvider(MarketDataProvider):
             with urllib.request.urlopen(url, timeout=self._timeout) as resp:  # noqa: S310
                 body = resp.read().decode("utf-8", errors="replace")
         except HTTPError as e:
+            # The same "no data" payload may arrive with an HTTP error
+            # status; read it the same way, and raise for anything else.
+            if _http_error_payload_is_no_data(e):
+                return {}
             raise ProviderError(f"twelvedata HTTP {e.code}") from e
         except (OSError, HTTPException) as e:  # URLError, timeouts, resets, truncated reads
             raise ProviderError(f"twelvedata fetch failed: {e}") from e
@@ -93,11 +135,11 @@ class TwelveDataProvider(MarketDataProvider):
         if not isinstance(data, dict):
             raise ProviderError(f"twelvedata returned an unexpected body: {body[:200]}")
         if data.get("status") == "error":
+            if _is_no_data_error(data):
+                # Unknown symbol, or no bars for the requested dates.
+                return {}
             code = data.get("code")
             msg = data.get("message", "unknown")
-            if code == 404:
-                # genuinely unknown symbol — treat as None
-                return {}
             raise ProviderError(f"twelvedata error {code}: {msg}")
         return data
 
@@ -171,6 +213,22 @@ class TwelveDataProvider(MarketDataProvider):
             except (KeyError, ValueError):
                 continue
         return sorted(out, key=lambda b: b.timestamp)
+
+
+def _http_error_payload_is_no_data(err: HTTPError) -> bool:
+    """True when an HTTP error carries a Twelve Data "no data" payload."""
+    if err.code in _ALWAYS_FAIL_CODES or err.code >= 500:
+        return False
+    try:
+        body = err.read().decode("utf-8", errors="replace")
+        data = json.loads(body)
+    except (OSError, HTTPException, ValueError, AttributeError, TypeError):
+        return False
+    return (
+        isinstance(data, dict)
+        and data.get("status") == "error"
+        and _is_no_data_error(data)
+    )
 
 
 def _parse_dt(s: object) -> datetime | None:

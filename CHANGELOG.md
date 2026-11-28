@@ -142,6 +142,54 @@ database before upgrading: migrations run when the broker opens it.
 
 ## [Unreleased]
 
+Work toward 0.2.0. The database moves to schema version 6 on first open
+(two indexes; no data change). Back up before upgrading.
+
+### Added
+
+- **`.env` is read automatically.** Importing the package loads its own
+  keys from `.env` in the working directory, so a key file works with no
+  code. Only the variables listed in `.env.example` are read, a variable
+  already set in the environment wins, and
+  `PAPERTRADE_INDIA_NO_DOTENV=1` turns it off.
+- `load_env(path=".env", override=False, only=None)` loads a `.env` file
+  explicitly, for another path or for every variable in a file.
+- **Rebuild lost trade history.** `broker.rebuild_trade_history()` and
+  the `rebuild-trades` CLI command write one aggregate trade for each
+  filled order that has none, for databases damaged by an upgrade before
+  0.1.1. Per-fill detail is not recoverable.
+- **BSE holidays for 2026** are bundled.
+- `CircuitOpenError`, raised when a circuit breaker refuses a call.
+- Indexes on `trades(account_id, symbol, executed_at)` and
+  `orders(account_id, product_type)` (migration 6).
+
+### Fixed
+
+- **NSE holidays for 2026.** The bundled list was missing seven holidays
+  and listed five days that are not holidays. It is regenerated from the
+  exchange-published list.
+- **Yahoo outages.** A network error or rate limit on a history call
+  raises `ProviderError`. It used to look like "no data".
+- **Twelve Data.** An answer saying no data is available for the
+  requested dates is read as empty and no longer raises.
+- **Price band without a previous close.** The last previous close seen
+  for the symbol in the same session is used as the fallback.
+- **Intraday replay under a rewound replay clock.** A split or bonus
+  scales exactly the trades committed before it.
+- **Bracket exit legs** are capped by what their own bracket holds.
+
+### Changed
+
+- **A split or bonus cancels open orders on that symbol**, as the
+  exchanges do. A filled bracket loses its exit legs, so place new ones
+  after the action.
+- **`CircuitBreakerProvider` raises on a failed call.** It used to return
+  `None` or an empty list. `PriceFeed` and `CompositeProvider` catch it
+  and move to the next provider; code that calls a breaker directly must
+  catch `ProviderError`.
+- An order can be refused by the price band when the quote has no
+  previous close but one was seen earlier in the session.
+
 ### Architecture refactor (internal, no public API changes)
 
 The 3,363-line ``broker.py`` god-class has been broken up into cohesive

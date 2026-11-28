@@ -478,6 +478,30 @@ class IndiaPaperBroker(BrokerInterface):
         with self.persistence.transaction() as conn:
             return _idempotency.cleanup_expired(conn, ttl=timedelta(hours=hours))
 
+    # ── Public API: repair ────────────────────────────────────────────
+
+    def rebuild_trade_history(self) -> int:
+        """Rebuild trade rows an old upgrade deleted. Returns the count.
+
+        Older builds deleted ``trades`` (and idempotency keys) while
+        keeping ``orders`` when they upgraded a first-version database,
+        and opening such an account logs a warning. This writes ONE
+        aggregate trade per filled order of this account that has none,
+        from the order's filled quantity, average price, fees, realized
+        P&L, side, symbol and fill time (creation time when missing).
+        Per-fill detail and idempotency keys are not recovered; only a
+        backup has those. One write transaction, idempotent (a second
+        call returns 0), never touches cash, positions or orders, and
+        records a ``trade_history_rebuilt`` event. See
+        :func:`infrastructure.migrations.rebuild_trade_history`.
+        """
+        with self.persistence.transaction() as conn:
+            n = _migrations.rebuild_trade_history(
+                conn, self.account_id, self._now_iso(), emit=self._ctx.emit,
+            )
+        self._drain_pending_events()
+        return n
+
     # ── Public API: account reset ─────────────────────────────────────
 
     def reset(self, initial_capital: float | None = None) -> None:

@@ -4,8 +4,10 @@ Every external call must be wrapped in a circuit breaker (per the
 backend-rules steering). The breaker has three states:
 
 - CLOSED: requests flow. Failures are counted in a rolling window.
-- OPEN: requests fail fast (returning ``None`` to the upstream
-  composite, which then tries the next provider). Triggered on
+- OPEN: requests fail fast by raising :class:`CircuitOpenError` (a
+  :class:`ProviderError`) without touching the wrapped provider, so an
+  upstream composite or :class:`PriceFeed` moves on to the next source.
+  Triggered on
   ≥ ``failure_threshold`` consecutive failures, or on > 50% failures
   in the rolling window once that window holds at least ``min_calls``
   calls (so one early error is never read as a 100% failure rate).
@@ -14,9 +16,15 @@ backend-rules steering). The breaker has three states:
 
 Success means "the call returned without raising". An empty answer
 (``None`` for an unknown symbol, ``[]`` for a range with no bars) is a
-healthy response; only a raised error counts as a failure. Providers
-must therefore raise :class:`ProviderError` on transport failures
-rather than returning empty.
+healthy response and is passed through unchanged; only a raised error
+counts as a failure. Providers must therefore raise
+:class:`ProviderError` on transport failures rather than returning empty.
+
+A failed call is counted and then re-raised as :class:`ProviderError`
+(any other exception type is wrapped, with the original as its cause),
+so callers can tell an outage from "no data". A call refused because the
+breaker is open, or because a recovery probe is already in flight,
+raises :class:`CircuitOpenError` and is not counted.
 
 Wrapping is opt-in at construction time:
 
@@ -38,6 +46,7 @@ from threading import RLock
 
 from .base import (
     OHLCV,
+    CircuitOpenError,
     MarketDataProvider,
     MarketQuote,
     ProviderError,
@@ -215,17 +224,30 @@ class CircuitBreakerProvider(MarketDataProvider):
 
     # ── Provider hot path ─────────────────────────────────────────────
 
+    def _refuse(self) -> CircuitOpenError:
+        state = self._health.state.value
+        return CircuitOpenError(
+            f"circuit breaker open for {self._inner.name} ({state}); call not attempted",
+        )
+
     def get_quote(self, symbol: str) -> MarketQuote | None:
+        """Quote from the wrapped provider, guarded by the breaker.
+
+        Returns whatever the provider returned (``None`` included, which
+        counts as a success). Raises :class:`CircuitOpenError` when the
+        breaker refuses the call, and :class:`ProviderError` after
+        recording a failure when the provider raised.
+        """
         if not self._allow_call():
-            return None
+            raise self._refuse()
         try:
             quote = self._inner.get_quote(symbol)
         except ProviderError:
             self._record_failure()
-            return None
-        except Exception:  # noqa: BLE001 — defensive
+            raise
+        except Exception as e:  # noqa: BLE001 — any other error counts too, re-raised as ProviderError
             self._record_failure()
-            return None
+            raise ProviderError(f"{type(e).__name__}: {e}") from e
         # ``None`` for an unknown symbol is *not* a circuit-breaker
         # failure — it's the provider correctly saying "not mine". The call
         # completed without raising, so the transport is healthy: count it
@@ -241,13 +263,24 @@ class CircuitBreakerProvider(MarketDataProvider):
         end: date,
         interval: str = "1d",
     ) -> list[OHLCV]:
+        """Bars from the wrapped provider, guarded by the breaker.
+
+        Same contract as :meth:`get_quote`: an empty list is a healthy
+        answer, a refused call raises :class:`CircuitOpenError`, and a
+        provider failure is recorded and re-raised as
+        :class:`ProviderError` (never turned into ``[]``).
+        """
         if not self._allow_call():
-            return []
+            raise self._refuse()
         try:
             bars = self._inner.get_history(symbol, start, end, interval)
-        except Exception:  # noqa: BLE001
+        except ProviderError:
             self._record_failure()
-            return []
+            raise
+        except Exception as e:  # noqa: BLE001 — any other error counts too, re-raised as ProviderError
+            self._record_failure()
+            raise ProviderError(f"{type(e).__name__}: {e}") from e
         # An empty range is a healthy answer too (see ``get_quote``).
         self._record_success()
         return bars
+

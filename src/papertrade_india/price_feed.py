@@ -43,6 +43,7 @@ from .providers import (
     MarketQuote,
     YFinanceProvider,
 )
+from .providers.base import CircuitOpenError as _CircuitOpenError
 from .providers.base import ProviderError as _ProviderError
 from .providers.base import is_valid_price as _is_valid_price
 
@@ -259,6 +260,11 @@ class PriceFeed:
         if isinstance(provider, MarketDataProvider):
             try:
                 return provider.get_quote(symbol)
+            except _CircuitOpenError as e:
+                # An open breaker is a known, already-logged state; keep
+                # the per-call note quiet and fall through.
+                logger.debug("provider %s skipped: %s", provider.name, e)
+                return None
             except _ProviderError as e:
                 logger.warning("provider %s raised: %s", provider.name, e)
                 return None

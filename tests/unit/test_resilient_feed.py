@@ -90,6 +90,23 @@ def test_flaky_provider_breaker_opens_chain_stays_up() -> None:
     assert breaker.health.is_open is True
 
 
+def test_open_breaker_falls_through_quietly(caplog: pytest.LogCaptureFixture) -> None:
+    # Once the breaker is open it refuses calls by raising; the feed still
+    # falls through to the next source, without a warning on every call.
+    flaky = _Provider("flaky", raises=True)
+    healthy = _Provider("healthy", last=50.0)
+    feed = resilient_feed([flaky, healthy], short_cache_ttl_seconds=0)
+    for _ in range(5):
+        feed.get_market_quote("RELIANCE")
+    assert feed.providers[0].health.is_open
+    flaky.calls = 0
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="papertrade_india.price_feed"):
+        assert feed.get_market_quote("RELIANCE").last == 50.0
+    assert flaky.calls == 0
+    assert not [r for r in caplog.records if r.name == "papertrade_india.price_feed"]
+
+
 def test_all_down_falls_back_to_long_cache() -> None:
     down = _Provider("down", raises=True)
     feed = resilient_feed([down], short_cache_ttl_seconds=0)

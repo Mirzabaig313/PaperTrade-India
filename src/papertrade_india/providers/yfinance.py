@@ -9,13 +9,32 @@ Capabilities
 - LAST_PRICE, QUOTE (bid/ask when ``fast_info`` exposes them), DELAYED.
 - OHLCV_DAILY (via ``ticker.history``).
 - NSE (.NS) by default; pass ``exchange_suffix="BO"`` for BSE.
+
+Failures versus "no data"
+-------------------------
+By default yfinance hides network failures inside ``Ticker.history`` and
+returns an empty frame, the same answer as an unknown symbol. Each
+history call here passes ``raise_errors=True``, which makes that one call
+raise instead (the process-wide yfinance setting is never touched). The
+library's "ticker missing" exceptions are read as "no data"; a rate limit
+or any other exception becomes :class:`ProviderError`.
+
+A date-range request on a symbol whose timezone lookup fails reports a
+missing timezone whether the symbol is unknown or the lookup itself hit a
+network error. One plain one-day request then decides: if Yahoo knows the
+symbol the range call is reported as a failure, otherwise as empty.
+
+On a yfinance without ``raise_errors`` or without the exception classes,
+history calls behave as they always did (failures look empty).
 """
 
 from __future__ import annotations
 
 import contextlib
 import logging
+import warnings
 from datetime import date, datetime, timedelta
+from typing import Any
 
 from .base import (
     OHLCV,
@@ -114,8 +133,9 @@ class YFinanceProvider(MarketDataProvider):
                 pass
 
             if last is None:
-                # Fall back to the daily history slot.
-                hist = ticker.history(period="1d", auto_adjust=self.auto_adjust)
+                # Fall back to the daily history slot. A failed fetch raises
+                # here (see ``_history``); "no data" comes back as None.
+                hist = _history(ticker, period="1d", auto_adjust=self.auto_adjust)
                 if hist is not None and not hist.empty:
                     close = float(hist["Close"].iloc[-1])
                     # A NaN close (no print yet) is "unknown", not a price.
@@ -125,11 +145,7 @@ class YFinanceProvider(MarketDataProvider):
                             volume = int(hist["Volume"].iloc[-1])
 
             if last is None:
-                # yfinance hides network and rate-limit errors in history()
-                # by default and hands back an empty frame, the same answer
-                # as an unknown symbol. Its switch to raise instead is
-                # process-wide config (or a deprecated argument), which a
-                # library must not flip, so this stays "unknown".
+                # Yahoo answered and has no price for this symbol.
                 return None
 
             return MarketQuote(
@@ -169,16 +185,19 @@ class YFinanceProvider(MarketDataProvider):
             ticker = yf.Ticker(f"{symbol}.{self.suffix}")
             # ``end`` is inclusive here but exclusive in yfinance, so ask
             # for one day past it — otherwise start == end yields no bars.
-            hist = ticker.history(
+            hist = _history(
+                ticker,
                 start=str(start), end=str(end + timedelta(days=1)),
                 interval=interval,
                 auto_adjust=self.auto_adjust,
             )
-        except Exception as e:  # noqa: BLE001
+        except ProviderError:
+            raise
+        except Exception as e:  # noqa: BLE001 — any library error is a failed fetch
             raise ProviderError(f"yfinance history failed: {e}") from e
         if hist is None or hist.empty:
-            # Ambiguous for the same reason as in get_quote: yfinance hides
-            # transport errors as an empty frame by default.
+            # Yahoo has no bars for this symbol and range (or, on a yfinance
+            # without ``raise_errors``, a hidden failure; see module notes).
             return []
 
         out: list[OHLCV] = []
@@ -197,6 +216,78 @@ class YFinanceProvider(MarketDataProvider):
             except Exception:  # noqa: BLE001 — skip malformed rows
                 continue
         return out
+
+
+# The per-call flag used below is deprecated in favour of a process-wide
+# yfinance switch, which this provider must not flip: other code in the
+# process may use the library too. Silence only that one message, so the
+# provider is not noisy and still works where warnings are errors.
+warnings.filterwarnings(
+    "ignore",
+    message=r"'raise_errors' deprecated",
+    category=DeprecationWarning,
+)
+
+
+def _missing_data_errors() -> tuple[type[BaseException], type[BaseException]] | None:
+    """yfinance's ``(ticker missing, timezone missing)`` exception classes.
+
+    ``None`` when this yfinance does not expose them; then failures cannot
+    be told apart from "no data" and ``raise_errors`` is not used at all.
+    """
+    try:
+        from yfinance.exceptions import (  # noqa: PLC0415, WPS433
+            YFTickerMissingError,
+            YFTzMissingError,
+        )
+    except ImportError:
+        return None
+    return YFTickerMissingError, YFTzMissingError
+
+
+def _history(ticker: Any, **kwargs: Any) -> Any:
+    """``ticker.history(**kwargs)`` with failures raised, not hidden.
+
+    Returns the frame, or ``None`` when Yahoo says it has no data. Raises
+    whatever the library raised for a failed fetch (network error, rate
+    limit, outage page); callers map that to :class:`ProviderError`.
+
+    Uses the per-call ``raise_errors=True`` argument of
+    ``Ticker.history`` (present in yfinance 1.8; its deprecation
+    warning is filtered at import). Falls back to a plain call, today's
+    behaviour, when the argument or the exception classes are missing.
+    """
+    errors = _missing_data_errors()
+    if errors is None:
+        return ticker.history(**kwargs)
+    missing, tz_missing = errors
+    try:
+        try:
+            return ticker.history(raise_errors=True, **kwargs)
+        except TypeError as e:
+            if "raise_errors" not in str(e):
+                raise
+            return ticker.history(**kwargs)
+    except tz_missing as e:
+        if "start" not in kwargs and "end" not in kwargs:
+            return None
+        # Unknown symbol, or a timezone lookup that failed on the network:
+        # the library reports both the same way. A one-day request skips
+        # that lookup, so it tells the two apart.
+        try:
+            probe = ticker.history(
+                period="1d", raise_errors=True,
+                auto_adjust=kwargs.get("auto_adjust", True),
+            )
+        except missing:
+            return None
+        if probe is None or probe.empty:
+            return None
+        raise ProviderError(
+            f"yfinance timezone lookup failed for a symbol Yahoo knows: {e}",
+        ) from e
+    except missing:
+        return None
 
 
 def _f(obj: object, key: str) -> float | None:

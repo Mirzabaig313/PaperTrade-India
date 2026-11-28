@@ -30,6 +30,7 @@ from __future__ import annotations
 
 from .base import (
     OHLCV,
+    CircuitOpenError,
     MarketDataProvider,
     MarketQuote,
     ProviderCapability,
@@ -99,6 +100,7 @@ __all__ = [
     "InMemoryShortCache",
     # Resilience
     "CircuitBreakerProvider",
+    "CircuitOpenError",
     "ProviderHealth",
     # Aggregation / lookup
     "CompositeProvider",

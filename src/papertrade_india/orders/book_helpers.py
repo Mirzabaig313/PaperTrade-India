@@ -23,6 +23,7 @@ from ..domain.exceptions import (
 )
 from ..domain.models import FillQuote, OrderSide
 from ..domain.rules.tick_lot_band import validate_band
+from ..infrastructure.market_hours import IST
 
 if TYPE_CHECKING:  # pragma: no cover
     from .._context import BrokerContext
@@ -64,10 +65,52 @@ def safe_market_quote(ctx: BrokerContext, symbol: str) -> MarketQuote | None:
         return None
 
 
+def resolve_prev_close(
+    ctx: BrokerContext,
+    symbol: str,
+    prev_close: float | None,
+) -> float | None:
+    """The previous close the band check uses, given a quote's value.
+
+    A positive ``prev_close`` is used as is and remembered, per symbol
+    and exchange, on this broker's book simulator
+    (:meth:`OrderBookSimulator.remember_prev_close`). A quote without
+    one (``None`` or not positive) falls back to the close remembered
+    for the same trading session; ``None`` (band check skipped) only
+    when no previous close was seen for the symbol this session.
+
+    The session is :meth:`NSECalendar.session_date_for` of the broker
+    clock's now, and the memo is used only while that is today's date
+    (a trading day, up to its close). After the close the session is
+    the next trading day, whose band rests on a close not seen yet, so
+    nothing is remembered or recalled then, and a close remembered on an
+    earlier trading day can never reject an order. In memory only:
+    never persisted, never fetched from the network.
+    """
+    now = ctx.clock.now()
+    now_ist = now.replace(tzinfo=IST) if now.tzinfo is None else now.astimezone(IST)
+    session = ctx.calendar.session_date_for(now_ist)
+    in_session = session == now_ist.date()
+    exchange = ctx.default_exchange.value
+    if prev_close is not None and prev_close > 0:
+        if in_session:
+            ctx.book_sim.remember_prev_close(symbol, exchange, session,
+                                             float(prev_close))
+        return prev_close
+    if not in_session:
+        return None
+    return ctx.book_sim.recalled_prev_close(symbol, exchange, session)
+
+
 def safe_prev_close(ctx: BrokerContext, symbol: str) -> float | None:
-    """Previous close for the band check, or ``None`` when unknown."""
+    """Previous close for the band check, or ``None`` when unknown.
+
+    From the rich quote, falling back to the close remembered earlier in
+    the session (:func:`resolve_prev_close`).
+    """
     mq = safe_market_quote(ctx, symbol)
-    return mq.prev_close if mq is not None else None
+    return resolve_prev_close(ctx, symbol,
+                              mq.prev_close if mq is not None else None)
 
 
 def fetch_fill_quote(ctx: BrokerContext, symbol: str) -> FillQuote:
@@ -135,7 +178,9 @@ def band_limits(
 
     ``None`` when the band does not apply: enforcement switched off
     (``MicrostructureConfig.enforce_price_band=False``), no band for the
-    symbol, or ``prev_close`` unknown. Same bounds as
+    symbol, or the previous close unknown (``prev_close`` missing and
+    none remembered this session, see :func:`resolve_prev_close`). Same
+    bounds as
     :func:`~papertrade_india.domain.rules.tick_lot_band.validate_band`:
     a price strictly above ``upper`` or below ``lower`` is outside.
     """
@@ -144,6 +189,7 @@ def band_limits(
     _, _, band_pct = symbol_microstructure(ctx, symbol)
     if not band_pct or band_pct <= 0:
         return None
+    prev_close = resolve_prev_close(ctx, symbol, prev_close)
     if prev_close is None or prev_close <= 0:
         return None
     return (prev_close * (1.0 - band_pct), prev_close * (1.0 + band_pct))
@@ -253,11 +299,13 @@ def require_price_in_band(
     on every fill path. Same switch, band and prev-close rules as the
     submission check on explicit prices: off with
     ``MicrostructureConfig.enforce_price_band=False``, skipped when the
-    band is unset or ``prev_close`` is unknown. Raises
+    band is unset or the previous close is unknown. Raises
     :class:`PriceBandViolation`.
 
     ``prev_close``: pass it when a rich quote is already in hand (``None``
-    meaning unknown); omit it and it is fetched only if the band applies.
+    meaning the quote has none); omit it and it is fetched only if the
+    band applies. Either way a missing value falls back to the close
+    remembered earlier in the session (:func:`resolve_prev_close`).
     """
     if not ctx.microstructure_config.enforce_price_band:
         return
@@ -266,7 +314,8 @@ def require_price_in_band(
         return
     close = (
         safe_prev_close(ctx, symbol) if prev_close is _FETCH
-        else cast("float | None", prev_close)
+        else resolve_prev_close(ctx, symbol,
+                                cast("float | None", prev_close))
     )
     validate_band(price, close, band_pct)
 
@@ -302,10 +351,11 @@ def maybe_apply_book_impact(
     provider has no depth. Then, in order:
 
     1. Band filter. When the daily band applies (:func:`band_limits`,
-       previous close from the quote), levels outside it are not
-       tradable and are dropped, real and synthetic alike. When the
-       previous close is unknown the band cannot be computed: nothing is
-       dropped, logged once per symbol at DEBUG. If no level of the
+       previous close from the quote, or the one remembered earlier in
+       the session when the quote has none), levels outside it are not
+       tradable and are dropped, real and synthetic alike. When no
+       previous close is known at all the band cannot be computed:
+       nothing is dropped, logged once per symbol at DEBUG. If no level of the
        order's side is left, :class:`PriceBandViolation` is raised.
     2. Depth decision on what is left. If it still contains a synthetic
        level, the book is a price-impact model, not evidence of missing
@@ -355,7 +405,7 @@ def maybe_apply_book_impact(
         if (
             ctx.microstructure_config.enforce_price_band
             and band_pct and band_pct > 0
-            and (mq.prev_close is None or mq.prev_close <= 0)
+            and resolve_prev_close(ctx, symbol, mq.prev_close) is None
             and ctx.book_sim.note_once("band_unknown", symbol)
         ):
             logger.debug(
@@ -423,6 +473,7 @@ def maybe_join_book_queue(
 __all__ = [
     "symbol_microstructure",
     "safe_market_quote",
+    "resolve_prev_close",
     "safe_prev_close",
     "fetch_fill_quote",
     "require_fresh_quote",

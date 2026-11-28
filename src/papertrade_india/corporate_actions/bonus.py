@@ -47,6 +47,12 @@ def apply(
     split-equivalent factor and records the account's highest trade
     rowid (``last_trade_rowid``) in the ``corporate_action`` event.
 
+    Resting orders are cancelled exactly as for a split
+    (:func:`splits.apply`), with ``rejection_reason`` "cancelled by N:D
+    bonus": every open order of the account in the symbol, held or not,
+    bracket legs included. A bracket whose entry already filled is then
+    UNPROTECTED; place new exits at post-bonus prices.
+
     Returns the action id. Idempotency is *not* enforced.
     """
     symbol = normalize_symbol(symbol)
@@ -68,35 +74,29 @@ def apply(
             applied_at_iso=now,
             notes=notes,
         )
+        cancelled = _store.cancel_resting_orders(
+            ctx, conn, symbol, f"cancelled by {ratio_num}:{ratio_den} bonus",
+        )
         existing = conn.execute(
             "SELECT qty, avg_cost FROM positions "
             "WHERE account_id = ? AND symbol = ?",
             (ctx.account_id, symbol),
         ).fetchone()
-        if existing is None:
-            logger.info(
-                "BONUS %s %d:%d recorded; no holding to adjust",
-                symbol, ratio_num, ratio_den,
+        if existing is not None:
+            old_qty = existing["qty"]
+            old_avg = existing["avg_cost"]
+            new_qty = old_qty * float(split_equiv)
+            new_avg = old_avg / float(split_equiv)
+            conn.execute(
+                "UPDATE positions SET qty = ?, avg_cost = ? "
+                "WHERE account_id = ? AND symbol = ?",
+                (new_qty, new_avg, ctx.account_id, symbol),
             )
-            return action_id
-
-        old_qty = existing["qty"]
-        old_avg = existing["avg_cost"]
-        new_qty = old_qty * float(split_equiv)
-        new_avg = old_avg / float(split_equiv)
-        conn.execute(
-            "UPDATE positions SET qty = ?, avg_cost = ? "
-            "WHERE account_id = ? AND symbol = ?",
-            (new_qty, new_avg, ctx.account_id, symbol),
-        )
-        ctx.settlement.rescale_pending_buys(
-            conn, account_id=ctx.account_id, symbol=symbol,
-            factor=float(split_equiv),
-        )
-        ctx.emit(
-            conn,
-            event_type="corporate_action",
-            payload={
+            ctx.settlement.rescale_pending_buys(
+                conn, account_id=ctx.account_id, symbol=symbol,
+                factor=float(split_equiv),
+            )
+            payload = {
                 "type": "bonus",
                 "symbol": symbol,
                 "ratio_num": ratio_num,
@@ -107,10 +107,21 @@ def apply(
                 "last_trade_rowid": _store.last_trade_rowid(
                     conn, ctx.account_id,
                 ),
-            },
-        )
+            }
+            if cancelled:
+                payload["cancelled_order_ids"] = cancelled
+            ctx.emit(conn, event_type="corporate_action", payload=payload)
 
+    if cancelled:
+        ctx.book_sim.clear_queue(symbol)
     ctx.drain_pending_events()
+    if existing is None:
+        logger.info(
+            "BONUS %s %d:%d recorded; no holding to adjust (%d open "
+            "order(s) cancelled)", symbol, ratio_num, ratio_den,
+            len(cancelled),
+        )
+        return action_id
     logger.info(
         "BONUS %s %d:%d applied to %s: %g → %g shares (avg ₹%.4f → ₹%.4f)",
         symbol, ratio_num, ratio_den, ctx.account_id,

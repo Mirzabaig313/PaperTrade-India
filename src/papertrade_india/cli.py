@@ -7,6 +7,7 @@ Usage::
     papertrade-india orders --status pending
     papertrade-india cancel-all
     papertrade-india reset --capital 1000000
+    papertrade-india rebuild-trades --account default
 
 The CLI is opt-in (``pip install 'papertrade-india[cli]'``); if Typer is
 not installed, importing this module raises a friendly error.
@@ -203,6 +204,22 @@ def expire_day_orders(
     b = _broker(db, account_id)
     n = b.expire_stale_day_orders()
     console.print(f"[green]Expired {n} DAY order(s).[/green]")
+
+
+@app.command("rebuild-trades")
+def rebuild_trades(
+    db: str = typer.Option("data/india_paper.db", help="SQLite DB path"),
+    account_id: str = typer.Option("default", "--account", help="Account ID"),
+) -> None:
+    """Rebuild trade rows an old upgrade deleted, from the order rows.
+
+    Writes one aggregate trade per filled order that has none (per-fill
+    detail and idempotency keys are not recovered; restore a backup for
+    those). Safe to run again: a second run rebuilds nothing.
+    """
+    b = _broker(db, account_id)
+    n = b.rebuild_trade_history()
+    console.print(f"[green]Rebuilt {n} trade row(s).[/green]")
 
 
 @app.command("ledger")
