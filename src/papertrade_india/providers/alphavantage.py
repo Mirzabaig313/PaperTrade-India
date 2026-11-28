@@ -20,7 +20,8 @@ import os
 import urllib.parse
 import urllib.request
 from datetime import date, datetime
-from urllib.error import HTTPError, URLError
+from http.client import HTTPException
+from urllib.error import HTTPError
 
 from .base import (
     OHLCV,
@@ -82,18 +83,23 @@ class AlphaVantageProvider(MarketDataProvider):
                 body = resp.read().decode("utf-8", errors="replace")
         except HTTPError as e:
             raise ProviderError(f"alphavantage HTTP {e.code}") from e
-        except (URLError, TimeoutError) as e:
+        except (OSError, HTTPException) as e:  # URLError, timeouts, resets, truncated reads
             raise ProviderError(f"alphavantage fetch failed: {e}") from e
         try:
             data = json.loads(body)
         except json.JSONDecodeError as e:
             raise ProviderError(f"alphavantage non-JSON response: {body[:200]}") from e
+        if not isinstance(data, dict):
+            raise ProviderError(f"alphavantage returned an unexpected body: {body[:200]}")
         if "Note" in data or "Information" in data:
             raise ProviderError(
                 "alphavantage rate-limited: "
                 f"{data.get('Note') or data.get('Information')}",
             )
         if "Error Message" in data:
+            # Alpha Vantage sends this for an invalid symbol and for a bad
+            # request alike, with no code to tell them apart; treated as
+            # "no data for this symbol".
             return {}
         return data
 
@@ -101,6 +107,8 @@ class AlphaVantageProvider(MarketDataProvider):
         data = self._fetch_json(
             {"function": "GLOBAL_QUOTE", "symbol": self._ticker(symbol)},
         )
+        if data and "Global Quote" not in data and "globalQuote" not in data:
+            raise ProviderError(f"alphavantage returned an unexpected quote body: {list(data)[:5]}")
         gq = data.get("Global Quote") or data.get("globalQuote") or {}
         if not gq:
             return None
@@ -139,6 +147,8 @@ class AlphaVantageProvider(MarketDataProvider):
                 "outputsize": "full",
             },
         )
+        if data and "Time Series (Daily)" not in data:
+            raise ProviderError(f"alphavantage returned an unexpected history body: {list(data)[:5]}")
         series = data.get("Time Series (Daily)") or {}
         out: list[OHLCV] = []
         for date_str, row in series.items():

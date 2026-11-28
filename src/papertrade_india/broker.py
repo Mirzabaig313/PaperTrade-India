@@ -34,6 +34,7 @@ from .domain.exceptions import AccountNotFoundError
 from .domain.models import (
     Account,
     Exchange,
+    FillQuote,
     Order,
     OrderSide,
     OrderStatus,
@@ -55,11 +56,12 @@ from .execution.simulation import (
 from .execution.slippage import SlippageConfig
 from .infrastructure import events as _events
 from .infrastructure import ledger as _ledger
+from .infrastructure import migrations as _migrations
 from .infrastructure.clock import Clock, WallClock
 from .infrastructure.market_hours import NSECalendar, SessionPhase
 from .infrastructure.observability import BrokerEvent, EventBus
 from .infrastructure.persistence import PathLike, Persistence
-from .infrastructure.symbols import SymbolMaster
+from .infrastructure.symbols import SymbolMaster, normalize_symbol
 from .infrastructure.watchlist import WatchlistStore
 from .interface import BrokerInterface
 from .orders import amo as _amo
@@ -139,8 +141,11 @@ class IndiaPaperBroker(BrokerInterface):
 
         self.persistence = Persistence(db_path)
         self._watchlist = WatchlistStore(self.persistence)
-        self.price_feed = price_feed or PriceFeed()
-        self.calendar = calendar or NSECalendar()
+        # Defaults follow the broker's venue (BSE → ``.BO`` quotes and the
+        # BSE holiday list). Injected feeds/calendars are used as given.
+        venue = str(getattr(exchange, "value", exchange)).upper()
+        self.price_feed = price_feed or PriceFeed(exchange=venue)
+        self.calendar = calendar or NSECalendar(exchange=venue)
 
         schedule: FeeSchedule
         if fee_config is None:
@@ -196,6 +201,10 @@ class IndiaPaperBroker(BrokerInterface):
         )
 
         self._ensure_account_exists(initial_capital, strict_open=strict_open)
+        # Read-only, never raises: warns if an old upgrade lost this
+        # account's trade history.
+        with self.persistence.read() as conn:
+            _migrations.warn_if_trade_history_missing(conn, self.account_id)
 
     # ── Clock / fee helpers (kept for backwards-compat callers) ───────
 
@@ -357,9 +366,14 @@ class IndiaPaperBroker(BrokerInterface):
         side: OrderSide,
         price: float,
     ) -> int | None:
-        """Public accessor for queued shares-ahead at a price level."""
+        """Public accessor for queued shares-ahead at a price level.
+
+        ``symbol`` is normalized (stripped, upper-cased) first, the form
+        resting orders are queued under.
+        """
         if not self._book_sim.config.enabled:
             return None
+        symbol = normalize_symbol(symbol)
         from .orders.book_helpers import symbol_microstructure  # noqa: PLC0415
         tick, _, _ = symbol_microstructure(self._ctx, symbol)
         return self._book_sim.queue_position(symbol, side, price, tick)
@@ -467,16 +481,37 @@ class IndiaPaperBroker(BrokerInterface):
     # ── Public API: account reset ─────────────────────────────────────
 
     def reset(self, initial_capital: float | None = None) -> None:
-        """Reset account to initial state (paper-trading reset)."""
+        """Reset account to initial state (paper-trading reset).
+
+        Per-account tables, all for this account only:
+
+        - ``orders``, ``trades``, ``positions``: deleted.
+        - ``idempotency_keys``: deleted. Each key points at an order that
+          no longer exists, so a retry after the reset is a new order.
+        - ``pending_settlements``: deleted. They describe trades the reset
+          wipes; left behind, a T+1 delivery buy from before the reset
+          would keep reducing sellable shares after it.
+        - ``cash_movements``: deleted, then re-seeded with one
+          ``initial_capital`` row equal to the resulting cash, so the
+          cash invariant holds.
+        - ``events``: kept. It is the audit trail, and an
+          ``account_reset`` event is appended to it.
+
+        ``realized_pl_total`` returns to 0; cash becomes
+        ``initial_capital`` when given, otherwise is kept as-is. Global
+        tables (``symbols``, ``corporate_actions``, ``watchlist``) and
+        other accounts are untouched. The in-memory order-book queue is
+        emptied too: its entries belong to the orders just deleted.
+        """
         with self.persistence.transaction() as conn:
-            conn.execute("DELETE FROM orders WHERE account_id = ?",
-                         (self.account_id,))
-            conn.execute("DELETE FROM trades WHERE account_id = ?",
-                         (self.account_id,))
-            conn.execute("DELETE FROM positions WHERE account_id = ?",
-                         (self.account_id,))
-            conn.execute("DELETE FROM cash_movements WHERE account_id = ?",
-                         (self.account_id,))
+            # Children before ``orders``: explicit rather than relying on
+            # the foreign-key cascade, which only fires with FKs on.
+            for table in (
+                "trades", "idempotency_keys", "pending_settlements",
+                "orders", "positions", "cash_movements",
+            ):
+                conn.execute(f"DELETE FROM {table} WHERE account_id = ?",
+                             (self.account_id,))
             now = self._now_iso()
             if initial_capital is not None:
                 conn.execute(
@@ -503,6 +538,7 @@ class IndiaPaperBroker(BrokerInterface):
                                notes="Account reset (cash preserved)")
             self._emit_event(conn, event_type="account_reset",
                              payload={"initial_capital": initial_capital})
+        self._book_sim.clear_queue()
         self._drain_pending_events()
         logger.info("RESET account %s", self.account_id)
 
@@ -515,14 +551,16 @@ class IndiaPaperBroker(BrokerInterface):
     def _execute_limit_fill(
         self,
         order: Order,
-        fill_price: float,
+        fill_price: float | FillQuote,
         fill_qty: float | None = None,
     ) -> None:
         """Shim: delegates to orders.limit.fill (used by LimitOrderWatcher)."""
         from .orders.limit import fill as _limit_fill  # noqa: PLC0415
         _limit_fill(self._ctx, order, fill_price, fill_qty=fill_qty)
 
-    def _trigger_stop_order(self, order: Order, last_price: float) -> None:
+    def _trigger_stop_order(
+        self, order: Order, last_price: float | FillQuote,
+    ) -> None:
         """Shim: delegates to orders.stop.trigger (used by LimitOrderWatcher)."""
         from .orders.stop import trigger as _stop_trigger  # noqa: PLC0415
         _stop_trigger(self._ctx, order, last_price)

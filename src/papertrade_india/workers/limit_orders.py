@@ -24,8 +24,13 @@ import logging
 import threading
 from typing import TYPE_CHECKING
 
-from ..domain.exceptions import OrderNoLongerPending, StalePriceRejected
-from ..domain.models import OrderSide, OrderStatus, OrderType
+from ..domain.exceptions import (
+    RETRYABLE_FILL_REFUSALS,
+    IntradayCutoffError,
+    OrderNoLongerPending,
+    OrderRejectedAtFill,
+)
+from ..domain.models import FillQuote, Order, OrderSide, OrderStatus, OrderType
 from ..infrastructure.market_hours import SessionPhase
 
 if TYPE_CHECKING:  # avoid runtime circular import
@@ -38,11 +43,29 @@ class LimitOrderWatcher(threading.Thread):
     """Periodically fill pending limit orders that have crossed the market.
 
     Each tick:
-      1. Skip if the market is closed.
-      2. Fetch all PENDING limit orders for the broker's account.
-      3. Get current price for each unique symbol.
-      4. Fill BUY limits when ``current_price <= limit_price``.
-      5. Fill SELL limits when ``current_price >= limit_price``.
+      1. Housekeeping (with ``enforce_market_hours`` on): expire DAY
+         orders and AMOs whose own session has closed, run the pre-open
+         auction at the first REGULAR tick, and try pending AMOs on
+         every REGULAR tick.
+      2. In the square-off window, close any open intraday exposure.
+         Before the window, on every REGULAR tick (market hours on),
+         close intraday exposure left over from an earlier session.
+         Both only while the automatic square-off is enabled.
+      3. Skip the rest if the market is closed.
+      4. Take one quote snapshot (:class:`FillQuote`) per symbol with an
+         open limit or stop order.
+      5. Trigger crossed stops (and retry the fill of stops already
+         triggered), then fill BUY limits when ``price <= limit_price``
+         and SELL limits when ``price >= limit_price``. The snapshot that
+         decided the cross is handed to the fill, which guards and
+         prices from it.
+
+    Correctness state (what is expired, triggered, filled or still
+    exposed) lives in the database and is re-derived every tick, so a
+    restart or a missed tick changes nothing. The only in-memory state
+    besides the once-a-day auction flag is which retryable refusals
+    (of orders, and of square-off sales per symbol, reason and day)
+    were already logged.
 
     Failures inside a tick are logged but never bubble — a flaky price
     feed shouldn't kill the watcher.
@@ -84,11 +107,31 @@ class LimitOrderWatcher(threading.Thread):
             ``broker.settle_due()`` so T+1 rows roll over without an
             external cron.
         auto_square_off_intraday:
-            When True, after the configured square-off time the watcher
-            calls :meth:`IndiaPaperBroker.square_off_intraday` once per
-            session. Default False — the broker's settlement engine
-            still tracks the time-of-day; this flag opts in to the
-            automatic execution.
+            When True (default), every tick in the square-off window
+            closes whatever intraday exposure is still open (the same
+            pass as :meth:`IndiaPaperBroker.square_off_intraday`); a
+            refused or interrupted pass is simply retried on the next
+            tick, with a refusal logged as a WARNING once per symbol,
+            reason and day and as DEBUG on repeats. The window starts at
+            ``SettlementConfig.auto_square_off_at`` and, with
+            ``enforce_market_hours`` on, ends at the 15:30 close. With
+            ``enforce_market_hours`` on, every REGULAR tick before the
+            window also closes intraday shares bought in an earlier
+            session (a missed or refused square-off), leaving today's
+            intraday shares for the cutoff. Neither pass runs when the
+            broker's ``SettlementConfig.auto_square_off_enabled`` is
+            False: intraday shares are then only closed by an explicit
+            :meth:`IndiaPaperBroker.square_off_intraday` call or a sell.
+        run_pre_open_auction:
+            Run the pre-open auction at the first REGULAR tick of the day.
+        fire_amo_at_open:
+            Try pending AMO market orders on every REGULAR tick until
+            they fill (an AMO refused at the open is retried later in
+            the same session).
+        expire_day_orders_at_close:
+            Expire DAY orders, and AMOs left unfilled through the first
+            session after they were placed, once that session has closed
+            (checked every tick from each order's creation time).
         """
         super().__init__(daemon=daemon, name="LimitOrderWatcher")
         self.broker = broker
@@ -101,10 +144,13 @@ class LimitOrderWatcher(threading.Thread):
         self._run_pre_open_auction = run_pre_open_auction
         self._fire_amo_at_open = fire_amo_at_open
         self._expire_day_orders_at_close = expire_day_orders_at_close
-        self._squared_off_today = False
         self._auction_done_today = False
-        self._amo_fired_today = False
-        self._day_expired_today = False
+        # order id -> reason of the retryable refusal already logged, so
+        # an order refused tick after tick for the same reason logs once.
+        self._refusals: dict[str, str] = {}
+        # symbol -> (reason, day) of the square-off refusal already
+        # logged; a new reason or a new day logs a WARNING again.
+        self._square_off_refusals: dict[str, tuple[str, object]] = {}
         self._last_settle_date = None
         self._tick_count = 0
 
@@ -152,23 +198,34 @@ class LimitOrderWatcher(threading.Thread):
         # Daily roll: also settle once per day independent of N-tick cadence,
         # so a watcher running at 5s interval doesn't miss a roll just because
         # the user didn't set ``settle_due_every``.
-        today = self.broker.clock.now().date()
+        now = self.broker.clock.now()
+        today = now.date()
         if self._last_settle_date != today:
             self._maybe_settle_due()
             self._last_settle_date = today
-            self._squared_off_today = False
             self._auction_done_today = False
-            self._amo_fired_today = False
-            self._day_expired_today = False
 
-        # Pre-open auction at the PRE_OPEN → REGULAR transition.
-        # Run it at the first REGULAR-phase tick of the day.
         # When ``enforce_market_hours`` is off the broker is being
         # driven manually (typical in tests / backtests), so we leave
         # phase-driven housekeeping to the test code rather than firing
         # auction / AMO / expiry against arbitrary wall-clock state.
-        phase = self.broker.calendar.current_phase(self.broker.clock.now())
+        phase = self.broker.calendar.current_phase(now)
         run_phase_hooks = self.broker.enforce_market_hours
+
+        # Expire DAY orders whose own session has closed. Runs first and
+        # on every tick: the broker decides per order from its creation
+        # time and the calendar, so a tick before the open leaves an
+        # order queued for today alone, and a watcher started fresh in
+        # the morning still expires yesterday's orders before anything
+        # can fill them.
+        if run_phase_hooks and self._expire_day_orders_at_close:
+            try:
+                self.broker.expire_stale_day_orders()
+            except Exception as e:  # noqa: BLE001 — never kill the loop
+                logger.exception("DAY-order expiry failed: %s", e)
+
+        # Pre-open auction at the PRE_OPEN → REGULAR transition: the
+        # first REGULAR-phase tick of the day.
         if (
             run_phase_hooks
             and self._run_pre_open_auction
@@ -187,138 +244,105 @@ class LimitOrderWatcher(threading.Thread):
                 logger.exception("Pre-open auction failed: %s", e)
             self._auction_done_today = True
 
-        # Fire any pending AMO market orders at session open.
+        # Pending AMO market orders: every REGULAR tick, so one refused
+        # at the open (band, liquidity, stale quote) is retried later in
+        # the same session. A filled AMO is no longer PENDING, so this
+        # never fires one twice.
+        fills = 0
         if (
             run_phase_hooks
             and self._fire_amo_at_open
-            and not self._amo_fired_today
             and phase == SessionPhase.REGULAR
         ):
-            try:
-                self.broker.fire_amo_orders()
-            except Exception as e:  # noqa: BLE001
-                logger.exception("AMO firing failed: %s", e)
-            self._amo_fired_today = True
+            fills += self._fire_amos()
 
-        # Expire DAY orders once we're past close.
-        if (
-            run_phase_hooks
-            and self._expire_day_orders_at_close
-            and not self._day_expired_today
-            and phase in (SessionPhase.POST_CLOSE, SessionPhase.CLOSED)
-        ):
-            # Only expire if we're past 15:30 today; CLOSED on a holiday
-            # / weekend morning shouldn't expire orders submitted
-            # against the previous trading day's session — those should
-            # still queue for the next REGULAR open. The simplest
-            # heuristic: only expire when CLOSED/POST_CLOSE on what was
-            # actually a trading day.
-            if self.broker.calendar.is_trading_day(today):
-                try:
-                    self.broker.expire_stale_day_orders()
-                except Exception as e:  # noqa: BLE001
-                    logger.exception("DAY-order expiry failed: %s", e)
-            self._day_expired_today = True
-
-        # Intraday auto-square-off, opt-in.
+        # Intraday square-off: every tick in the square-off window, with
+        # no "done today" flag. The open intraday exposure is recomputed
+        # from what filled each time, so a pass that was refused or
+        # interrupted, or shares that filled after an earlier pass, are
+        # picked up by the next tick. With market hours on the window is
+        # the rest of the REGULAR session after the cutoff. Before the
+        # cutoff, on every REGULAR tick (market hours on), intraday
+        # shares left open from an earlier session are closed at once
+        # rather than waiting for today's cutoff. Both passes are the
+        # automatic square-off: with ``SettlementConfig``
+        # ``auto_square_off_enabled`` off neither runs.
         if (
             self._auto_square_off_intraday
-            and not self._squared_off_today
-            and self.broker.settlement.is_square_off_time(
-                self.broker.clock.now(),
+            and self.broker.settlement.config.auto_square_off_enabled
+        ):
+            in_window = (
+                self.broker.settlement.is_square_off_time(now)
+                and (not run_phase_hooks or phase == SessionPhase.REGULAR)
             )
-        ):
-            try:
-                n = self.broker.square_off_intraday()
-                self._squared_off_today = True
-                if n:
-                    logger.info(
-                        "Auto-squared off %d intraday position(s)", n,
-                    )
-            except Exception as e:  # noqa: BLE001
-                logger.exception("Auto square-off failed: %s", e)
+            if in_window:
+                self._square_off(carried_over_only=False)
+            elif run_phase_hooks and phase == SessionPhase.REGULAR:
+                self._square_off(carried_over_only=True)
 
-        if self.broker.enforce_market_hours and not self.broker.calendar.is_market_open(
-            self.broker.clock.now()
-        ):
-            return 0
+        if run_phase_hooks and phase != SessionPhase.REGULAR:
+            return fills
 
         # Pull every order type the watcher cares about.
         all_pending = self.broker.get_orders(status=OrderStatus.PENDING, limit=1000)
         partials = self.broker.get_orders(
             status=OrderStatus.PARTIALLY_FILLED, limit=1000,
         )
+        open_ids = {o.id for o in all_pending + partials}
+        self._refusals = {
+            k: v for k, v in self._refusals.items() if k in open_ids
+        }
 
         limits: list = []
         stops: list = []
-        bracket_children_pending: list = []
         for o in all_pending + partials:
             if o.order_type == OrderType.LIMIT:
                 # Bracket children stay quiet until parent fills.
-                if o.parent_order_id is not None:
-                    parent = self.broker.get_order(o.parent_order_id)
-                    if parent is None or parent.status != OrderStatus.FILLED:
-                        bracket_children_pending.append(o)
-                        continue
+                if not self._parent_filled(o):
+                    continue
                 limits.append(o)
             elif o.order_type in (OrderType.STOP_MARKET, OrderType.STOP_LIMIT):
                 # Same gating for stop children.
-                if o.parent_order_id is not None:
-                    parent = self.broker.get_order(o.parent_order_id)
-                    if parent is None or parent.status != OrderStatus.FILLED:
-                        bracket_children_pending.append(o)
-                        continue
+                if not self._parent_filled(o):
+                    continue
                 stops.append(o)
 
         if not limits and not stops:
-            return 0
+            return fills
 
-        # One price fetch per symbol per tick.
+        # One quote snapshot per symbol per tick. The same snapshot
+        # decides whether an order is crossed and is handed to the fill,
+        # which applies the stale / real-time guards to it and prices
+        # from it, so the quote that triggers a fill is the one that
+        # prices it.
         symbols = {o.symbol for o in (limits + stops)}
-        prices: dict[str, float | None] = {}
-        stale_symbols: set[str] = set()
+        quotes: dict[str, FillQuote | None] = {}
         for s in symbols:
             try:
-                quote = self.broker.price_feed.get_quote(s)
-                prices[s] = quote.price
-                if quote.is_stale:
-                    stale_symbols.add(s)
+                quotes[s] = FillQuote.fetch(self.broker.price_feed, s)
             except Exception as e:  # noqa: BLE001
                 logger.warning("Price unavailable for %s: %s", s, e)
-                prices[s] = None
-
-        fills = 0
+                quotes[s] = None
 
         # ── Stop triggers first: a stop firing this tick could cancel a
         # bracket sibling and shorten the limits list we'd otherwise hit.
         for stop in stops:
-            price = prices.get(stop.symbol)
-            if price is None or stop.stop_price is None:
+            quote = quotes.get(stop.symbol)
+            if quote is None or stop.stop_price is None:
                 continue
-            if (
-                self.broker.enforce_fresh_prices
-                and stop.symbol in stale_symbols
-            ):
-                continue
-            triggered = (
+            price = quote.price
+            # A STOP_MARKET triggered on an earlier tick is a market
+            # order waiting to execute: retry its fill whatever the
+            # price does now. The trigger itself happens only once.
+            triggered = stop.triggered_at is not None or (
                 (stop.side == OrderSide.BUY and price >= stop.stop_price)
                 or (stop.side == OrderSide.SELL and price <= stop.stop_price)
             )
-            if triggered:
-                try:
-                    self.broker._trigger_stop_order(stop, price)
-                    fills += 1
-                except OrderNoLongerPending:
-                    logger.debug(
-                        "Stop %s cleared between selection and trigger",
-                        stop.id,
-                    )
-                except StalePriceRejected:
-                    logger.debug("Stop %s skipped: stale price", stop.id)
-                except Exception as e:  # noqa: BLE001
-                    logger.exception(
-                        "Failed to trigger stop %s: %s", stop.id, e,
-                    )
+            if not triggered:
+                continue
+            if self._attempt(stop, "stop", self.broker._trigger_stop_order,
+                             stop, quote):
+                fills += 1
 
         # ── Limit fills (existing behavior, with bracket-aware gating).
         # Re-pull pending limits because stop triggers may have produced
@@ -331,51 +355,132 @@ class LimitOrderWatcher(threading.Thread):
                 ) + self.broker.get_orders(
                     status=OrderStatus.PARTIALLY_FILLED, limit=1000,
                 )
-                if o.order_type == OrderType.LIMIT
-                and (
-                    o.parent_order_id is None
-                    or (
-                        (parent := self.broker.get_order(o.parent_order_id))
-                        is not None and parent.status == OrderStatus.FILLED
-                    )
-                )
+                if o.order_type == OrderType.LIMIT and self._parent_filled(o)
             ]
 
         for order in limits:
-            price = prices.get(order.symbol)
-            if price is None or order.limit_price is None:
+            quote = quotes.get(order.symbol)
+            if quote is None or order.limit_price is None:
                 continue
-            if (
-                self.broker.enforce_fresh_prices
-                and order.symbol in stale_symbols
-            ):
-                continue
+            price = quote.price
             should_fill = (
                 (order.side == OrderSide.BUY and price <= order.limit_price)
                 or (order.side == OrderSide.SELL and price >= order.limit_price)
             )
-            if should_fill:
-                remaining = order.qty - order.filled_qty
-                slice_qty = self.broker.partial_fill_config.fill_qty(remaining)
-                if slice_qty <= 0:
-                    continue
-                try:
-                    self.broker._execute_limit_fill(
-                        order, price, fill_qty=slice_qty,
-                    )
-                    fills += 1
-                except OrderNoLongerPending:
-                    logger.debug(
-                        "Order %s cleared between selection and fill",
-                        order.id,
-                    )
-                except StalePriceRejected:
-                    logger.debug("Order %s skipped: stale price", order.id)
-                except Exception as e:  # noqa: BLE001
-                    logger.exception(
-                        "Failed to fill limit order %s: %s", order.id, e,
-                    )
+            if not should_fill:
+                continue
+            remaining = order.qty - order.filled_qty
+            slice_qty = self.broker.partial_fill_config.fill_qty(remaining)
+            if slice_qty <= 0:
+                continue
+            if self._attempt(order, "limit order",
+                             self.broker._execute_limit_fill,
+                             order, quote, fill_qty=slice_qty):
+                fills += 1
         return fills
+
+    def _square_off(self, *, carried_over_only: bool) -> None:
+        """Run one square-off pass with this watcher's refusal memo.
+
+        Calls the order layer directly (``broker.square_off_intraday``
+        takes no memo) so a symbol refused on every tick logs a WARNING
+        once per reason and day, and DEBUG on the repeats.
+        """
+        from ..orders import state as _orders_state  # noqa: PLC0415
+
+        try:
+            ctx = self.broker._ctx
+            if carried_over_only:
+                n = _orders_state.square_off_carried_over(
+                    ctx, refusals=self._square_off_refusals,
+                )
+            else:
+                n = _orders_state.square_off_intraday(
+                    ctx, refusals=self._square_off_refusals,
+                )
+            if n:
+                logger.info(
+                    "Auto-squared off %d %sintraday position(s)", n,
+                    "carried-over " if carried_over_only else "",
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.exception("Auto square-off failed: %s", e)
+
+    def _parent_filled(self, order: Order) -> bool:
+        """True unless ``order`` is a bracket child whose parent has not
+        filled yet (children stay dormant until then)."""
+        if order.parent_order_id is None:
+            return True
+        parent = self.broker.get_order(order.parent_order_id)
+        return parent is not None and parent.status == OrderStatus.FILLED
+
+    def _fire_amos(self) -> int:
+        """Try every PENDING AMO market order once. Returns fills."""
+        fired = 0
+        for o in self.broker.get_orders(status=OrderStatus.PENDING, limit=1000):
+            if o.order_type != OrderType.MARKET or o.time_in_force != "AMO":
+                continue
+            if self._attempt(o, "AMO",
+                             self.broker._fill_pending_market_parent, o.id):
+                fired += 1
+        if fired:
+            logger.info("Fired %d AMO market order(s)", fired)
+        return fired
+
+    def _attempt(self, order: Order, label: str, fn, *args, **kwargs) -> bool:
+        """Run one fill attempt for ``order``; True when it went through.
+
+        Outcomes other than success never escape:
+
+        - Retryable refusals (:data:`RETRYABLE_FILL_REFUSALS`: band,
+          liquidity, stale or delayed quote, no price, intraday cutoff)
+          leave the order open for a later tick. They are expected, so
+          they are logged as one line without a traceback, and only when
+          the order is first refused for that reason; repeats of the same
+          refusal on later ticks go to DEBUG.
+        - :class:`OrderRejectedAtFill`: the fill path already committed
+          the rejection and logged it as a WARNING, so it is noted here
+          at DEBUG only.
+        - :class:`OrderNoLongerPending`: the order was cancelled or
+          filled elsewhere between selection and this attempt.
+        - Anything else is unexpected and logged with its traceback.
+        """
+        try:
+            fn(*args, **kwargs)
+        except OrderRejectedAtFill:
+            self._refusals.pop(order.id, None)
+            logger.debug("%s %s rejected at fill; it is closed",
+                         label.capitalize(), order.id)
+            return False
+        except OrderNoLongerPending:
+            self._refusals.pop(order.id, None)
+            logger.debug("%s %s cleared between selection and fill",
+                         label.capitalize(), order.id)
+            return False
+        except RETRYABLE_FILL_REFUSALS as e:
+            self._note_refusal(order, label, e)
+            return False
+        except Exception as e:  # noqa: BLE001 — never let one order kill the tick
+            logger.exception("Failed to fill %s %s: %s", label, order.id, e)
+            return False
+        self._refusals.pop(order.id, None)
+        return True
+
+    def _note_refusal(self, order: Order, label: str, error: Exception) -> None:
+        """Log a retryable refusal once per order and reason."""
+        reason = type(error).__name__
+        if self._refusals.get(order.id) == reason:
+            logger.debug("%s %s still refused (%s); retrying next tick",
+                         label.capitalize(), order.id, reason)
+            return
+        self._refusals[order.id] = reason
+        level = (
+            logging.INFO if isinstance(error, IntradayCutoffError)
+            else logging.WARNING
+        )
+        logger.log(level, "%s %s %s %g %s not filled, will retry: %s: %s",
+                   label.capitalize(), order.id, order.side.value.upper(),
+                   order.qty, order.symbol, reason, error)
 
     def _maybe_settle_due(self) -> None:
         """Roll T+1 settlements for the broker. Defensive — never raises."""

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 from ..domain.exceptions import InsufficientFundsError
 from ..infrastructure import ledger as _ledger
+from ..infrastructure.symbols import normalize_symbol
 from . import store as _store
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -49,8 +50,12 @@ def apply(
       subscription cost (preserves the round-trip P&L invariant).
     - Insufficient cash raises :class:`InsufficientFundsError`.
 
+    ``symbol`` is normalized (stripped, upper-cased) before use, so
+    it matches the position orders created.
+
     Returns the action id whether or not the user subscribes.
     """
+    symbol = normalize_symbol(symbol)
     if ratio_num <= 0 or ratio_den <= 0:
         raise ValueError("ratio components must be positive integers")
     if subscription_price <= 0:

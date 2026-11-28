@@ -13,7 +13,12 @@ from __future__ import annotations
 
 import logging
 
-from papertrade_india import IndiaPaperBroker, OrderType
+from papertrade_india import (
+    IndiaPaperBroker,
+    OrderType,
+    SettlementConfig,
+    SettlementMode,
+)
 
 
 def main() -> None:
@@ -26,6 +31,10 @@ def main() -> None:
         initial_capital=1_000_000.0,
         db_path="examples/_local/basic.db",
         account_id="basic-demo",
+        # Same-day buy and sell of delivery shares needs T+0 settlement.
+        # The default is T+1, where shares bought today cannot be sold as
+        # delivery until the next trading day.
+        settlement_config=SettlementConfig(mode=SettlementMode.T_PLUS_0),
         # Set to True in real use; False here so the example runs anytime.
         enforce_market_hours=False,
     )

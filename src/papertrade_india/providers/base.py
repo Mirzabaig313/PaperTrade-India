@@ -25,6 +25,7 @@ Backwards-compat: every concrete provider here also defines a thin
 from __future__ import annotations
 
 import abc
+import math
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import Flag, auto
@@ -158,6 +159,20 @@ class ProviderInfo:
     requires_network: bool = True
     homepage: str | None = None
     notes: str = ""
+
+
+def is_valid_price(value: object) -> bool:
+    """True when ``value`` is a usable price: a finite number above zero.
+
+    ``NaN``, ``±inf``, zero, negatives and non-numbers are all rejected,
+    so callers can fall through to the next provider instead of filling
+    at a garbage print.
+    """
+    try:
+        v = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(v) and v > 0
 
 
 class ProviderError(Exception):

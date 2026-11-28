@@ -6,10 +6,17 @@ backend-rules steering). The breaker has three states:
 - CLOSED: requests flow. Failures are counted in a rolling window.
 - OPEN: requests fail fast (returning ``None`` to the upstream
   composite, which then tries the next provider). Triggered on
-  ≥ ``failure_threshold`` consecutive failures or > 50% failures in
-  the rolling window.
+  ≥ ``failure_threshold`` consecutive failures, or on > 50% failures
+  in the rolling window once that window holds at least ``min_calls``
+  calls (so one early error is never read as a 100% failure rate).
 - HALF_OPEN: after ``open_seconds``, one probe is allowed. On success
   the breaker closes; on failure it re-opens.
+
+Success means "the call returned without raising". An empty answer
+(``None`` for an unknown symbol, ``[]`` for a range with no bars) is a
+healthy response; only a raised error counts as a failure. Providers
+must therefore raise :class:`ProviderError` on transport failures
+rather than returning empty.
 
 Wrapping is opt-in at construction time:
 
@@ -91,6 +98,11 @@ class CircuitBreakerProvider(MarketDataProvider):
         Default 0.5 (50%).
     window_size:
         Rolling-window size in calls. Default 20.
+    min_calls:
+        The failure-rate rule only applies once the rolling window holds
+        at least this many calls; before that only the consecutive
+        rule can open the breaker. Default 10. Capped at ``window_size``
+        so the rate rule can always apply once the window is full.
     open_seconds:
         How long the breaker stays OPEN before allowing a probe.
         Default 30 seconds.
@@ -103,10 +115,12 @@ class CircuitBreakerProvider(MarketDataProvider):
         failure_rate_threshold: float = 0.5,
         window_size: int = 20,
         open_seconds: float = 30.0,
+        min_calls: int = 10,
     ) -> None:
         self._inner = inner
         self._failure_threshold = int(failure_threshold)
         self._failure_rate_threshold = float(failure_rate_threshold)
+        self._min_calls = max(1, min(int(min_calls), int(window_size)))
         self._open_seconds = float(open_seconds)
         self._lock = RLock()
         self._health = ProviderHealth(
@@ -171,9 +185,13 @@ class CircuitBreakerProvider(MarketDataProvider):
             self._health.consecutive_failures += 1
             self._health.last_failure_at = datetime.now()
             self._health.recent_results.append(False)
+            rate_applies = len(self._health.recent_results) >= self._min_calls
             should_open = (
                 self._health.consecutive_failures >= self._failure_threshold
-                or self._health.failure_rate > self._failure_rate_threshold
+                or (
+                    rate_applies
+                    and self._health.failure_rate > self._failure_rate_threshold
+                )
             )
             if should_open and self._health.state != _State.OPEN:
                 self._health.state = _State.OPEN
@@ -209,9 +227,11 @@ class CircuitBreakerProvider(MarketDataProvider):
             self._record_failure()
             return None
         # ``None`` for an unknown symbol is *not* a circuit-breaker
-        # failure — it's the provider correctly saying "not mine".
-        if quote is not None:
-            self._record_success()
+        # failure — it's the provider correctly saying "not mine". The call
+        # completed without raising, so the transport is healthy: count it
+        # as a success. Otherwise a half-open probe that hits an unknown
+        # symbol never resolves and the breaker stays HALF_OPEN forever.
+        self._record_success()
         return quote
 
     def get_history(
@@ -228,6 +248,6 @@ class CircuitBreakerProvider(MarketDataProvider):
         except Exception:  # noqa: BLE001
             self._record_failure()
             return []
-        if bars:
-            self._record_success()
+        # An empty range is a healthy answer too (see ``get_quote``).
+        self._record_success()
         return bars

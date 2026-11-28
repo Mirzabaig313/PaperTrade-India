@@ -11,6 +11,7 @@ import logging
 from fractions import Fraction
 from typing import TYPE_CHECKING
 
+from ..infrastructure.symbols import normalize_symbol
 from . import store as _store
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -38,8 +39,17 @@ def apply(
     ``new_qty = old_qty * (num + den) / den``, with avg_cost adjusted to
     preserve total cost basis.
 
+    ``symbol`` is normalized (stripped, upper-cased) before use, so
+    it matches the position orders created.
+
+    As with a split, when the account holds the symbol the same
+    transaction scales its pending T+1 delivery buys by the
+    split-equivalent factor and records the account's highest trade
+    rowid (``last_trade_rowid``) in the ``corporate_action`` event.
+
     Returns the action id. Idempotency is *not* enforced.
     """
+    symbol = normalize_symbol(symbol)
     if ratio_num <= 0 or ratio_den <= 0:
         raise ValueError("ratio components must be positive integers")
     bonus_ratio = Fraction(ratio_num, ratio_den)
@@ -79,6 +89,10 @@ def apply(
             "WHERE account_id = ? AND symbol = ?",
             (new_qty, new_avg, ctx.account_id, symbol),
         )
+        ctx.settlement.rescale_pending_buys(
+            conn, account_id=ctx.account_id, symbol=symbol,
+            factor=float(split_equiv),
+        )
         ctx.emit(
             conn,
             event_type="corporate_action",
@@ -90,6 +104,9 @@ def apply(
                 "ex_date": ex_date,
                 "old_qty": old_qty,
                 "new_qty": new_qty,
+                "last_trade_rowid": _store.last_trade_rowid(
+                    conn, ctx.account_id,
+                ),
             },
         )
 

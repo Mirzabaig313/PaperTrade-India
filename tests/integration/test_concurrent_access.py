@@ -73,7 +73,10 @@ def test_concurrent_buys_preserve_cash_invariant(tmp_path, stub_provider):
     orders = broker.get_orders(limit=200)
     assert len(orders) == 50
     total_fees = sum(o.fees_paid for o in orders)
-    expected_cash = 10_000_000.0 - 50 * 1000.0 - total_fees
+    # Fills carry the default 5 bps slippage (bare price, no book).
+    assert all(o.filled_avg_price == pytest.approx(1000.5) for o in orders)
+    principal = sum(o.filled_qty * o.filled_avg_price for o in orders)
+    expected_cash = 10_000_000.0 - principal - total_fees
     a = broker.get_account()
     assert a.cash == pytest.approx(expected_cash, abs=0.01)
 
@@ -110,11 +113,84 @@ def test_concurrent_buys_with_some_failing(tmp_path, stub_provider):
     qty = pos.qty if pos else 0
     orders = broker.get_orders(limit=200)
     # Only filled orders count toward fees on cash.
-    filled_fees = sum(
-        o.fees_paid for o in orders if o.status.value == "filled"
-    )
-    expected_cash = initial_cash - qty * 1000.0 - filled_fees
+    filled = [o for o in orders if o.status.value == "filled"]
+    filled_fees = sum(o.fees_paid for o in filled)
+    # Fills carry the default 5 bps slippage (bare price, no book).
+    assert all(o.filled_avg_price == pytest.approx(1000.5) for o in filled)
+    principal = sum(o.filled_qty * o.filled_avg_price for o in filled)
+    assert sum(o.filled_qty for o in filled) == qty
+    expected_cash = initial_cash - principal - filled_fees
     assert a.cash == pytest.approx(expected_cash, abs=0.01), (
         f"Cash drift detected: got {a.cash}, expected {expected_cash}"
     )
     assert a.cash >= 0
+
+
+def _run_after_barrier(fns) -> list[Exception]:
+    """Start one thread per callable, release them together, join all.
+
+    Returns the exceptions the callables raised (empty if none).
+    """
+    barrier = threading.Barrier(len(fns))
+    errors: list[Exception] = []
+    lock = threading.Lock()
+
+    def runner(fn):
+        barrier.wait(timeout=10)
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001 — collected for the assert
+            with lock:
+                errors.append(e)
+
+    threads = [threading.Thread(target=runner, args=(fn,)) for fn in fns]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    return errors
+
+
+def test_overlapping_partial_fills_do_not_lose_shares(tmp_path, stub_provider):
+    """Regression: two watchers that selected the same PENDING order
+    each apply a one-share slice. Both slices must land on the order,
+    not just on the position.
+
+    Deterministic: both threads hold the same stale snapshot (what two
+    overlapping watcher ticks read before filling), so whichever commits
+    second used to overwrite ``filled_qty`` from that snapshot.
+    """
+    from papertrade_india import OrderType, PartialFillConfig, PriceFeed
+
+    stub_provider.set("RELIANCE", 1000.0)
+    feed = PriceFeed(providers=[stub_provider], short_cache_ttl_seconds=0)
+    broker = IndiaPaperBroker(
+        initial_capital=1_000_000.0,
+        db_path=tmp_path / "overlap.db",
+        account_id="overlap",
+        price_feed=feed,
+        enforce_market_hours=False,
+        partial_fill_config=PartialFillConfig(enabled=True, max_per_tick=1),
+    )
+    order = broker.buy("RELIANCE", 10, order_type=OrderType.LIMIT,
+                       limit_price=1000.0)
+    snapshot = broker.get_order(order.id)
+
+    errors = _run_after_barrier([
+        lambda: broker._execute_limit_fill(snapshot, 1000.0, fill_qty=1),
+        lambda: broker._execute_limit_fill(snapshot, 1000.0, fill_qty=1),
+    ])
+    assert errors == []
+
+    after = broker.get_order(order.id)
+    with broker.persistence.read() as conn:
+        trades = conn.execute(
+            "SELECT qty, fees FROM trades WHERE order_id = ?", (order.id,),
+        ).fetchall()
+    pos = broker.get_position("RELIANCE")
+    assert len(trades) == 2
+    assert after.filled_qty == 2
+    assert sum(t["qty"] for t in trades) == 2
+    assert pos is not None and pos.qty == 2
+    assert after.fees_paid == pytest.approx(sum(t["fees"] for t in trades))
+    assert broker.verify_cash_invariant()

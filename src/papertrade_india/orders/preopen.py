@@ -74,9 +74,10 @@ class AuctionMatch:
         Total quantity matched at the equilibrium price.
     fills:
         ``[(order_id, fill_qty, fill_price)]`` for every order that
-        partially or fully filled. Caller is responsible for applying
-        the fills via :meth:`IndiaPaperBroker._execute_limit_fill` or
-        equivalent.
+        partially or fully filled. From :func:`compute_equilibrium`
+        these are the proposed allocations, which the caller applies;
+        from :func:`run` they are the fills it actually applied, and
+        ``matched_volume`` counts only those.
     """
 
     equilibrium_price: float | None
@@ -192,11 +193,54 @@ def run(ctx: BrokerContext) -> AuctionMatch:  # type: ignore[name-defined]
 
     Symbol scoping: the auction runs **per symbol**. We loop over every
     symbol with at least one PENDING limit on this account.
+
+    Quotes: one snapshot per symbol supplies the tie-break reference
+    price and the previous close for the band check (fetched once for
+    the symbol when no snapshot could be taken). The fill price is the
+    auction's matched price, taken from the orders' limits, not from a
+    quote, so the stale and real-time guards do not apply to it, nor
+    does the locked-side check (the matched legs cross each other, not
+    the displayed book), nor slippage: buyer and seller both trade at
+    the equilibrium price.
+
+    All or nothing per symbol: every leg of one symbol's match is
+    applied in ONE write transaction, or none is.
+
+    - Before the transaction, market and clock checks for the whole
+      match: the equilibrium price against the daily band (once, it is
+      the same for every leg) and each leg's intraday cutoff. A refusal
+      leaves every leg of that match pending for the regular session,
+      with nothing rejected, and the auction moves on to the next
+      symbol.
+    - Inside the transaction each leg is re-read and revalidated against
+      the account and written (:func:`orders.limit.fill_in_transaction`),
+      in the order the match lists them: buys first, then sells, each in
+      submission order. Each leg sees what the legs before it wrote, so
+      two buys that are affordable one at a time but not together are
+      caught, and a sell's proceeds never fund a buy of the same match.
+    - If one leg fails that revalidation (funds, notional or position
+      cap, shares), everything the match wrote is rolled back, the
+      failing order gets its normal fill-time rejection
+      (:func:`orders.state.reject_at_fill`, judged on the state left by
+      the legs before it), and the other legs stay pending for the
+      regular session. If a leg is no longer open (cancelled meanwhile)
+      or no longer has the quantity it was matched with (filled in part
+      elsewhere), the match is rolled back and nothing is rejected.
+
+    ``matched_volume`` and ``fills`` report only what was applied.
     """
-    from ..domain.exceptions import OrderNoLongerPending  # noqa: PLC0415
-    from ..domain.models import OrderSide, OrderStatus, OrderType  # noqa: PLC0415
+    from ..domain.exceptions import RETRYABLE_FILL_REFUSALS  # noqa: PLC0415
+    from ..domain.models import (  # noqa: PLC0415
+        OrderSide,
+        OrderStatus,
+        OrderType,
+    )
     from . import state as _state  # noqa: PLC0415
-    from .limit import fill as _limit_fill  # noqa: PLC0415
+    from .book_helpers import (  # noqa: PLC0415
+        fetch_fill_quote,
+        require_price_in_band,
+        safe_prev_close,
+    )
 
     with ctx.persistence.read() as conn:
         rows = conn.execute(
@@ -242,33 +286,113 @@ def run(ctx: BrokerContext) -> AuctionMatch:  # type: ignore[name-defined]
             for o in orders if o.side == OrderSide.SELL
         ]
         try:
-            ref_price = ctx.price_feed.get_price(symbol)
-        except Exception:  # noqa: BLE001
-            ref_price = None
+            snapshot = fetch_fill_quote(ctx, symbol)
+        except Exception:  # noqa: BLE001 — the reference is only a tie-break
+            snapshot = None
+        ref_price = snapshot.price if snapshot is not None else None
 
         match = compute_equilibrium(buys=buys, sells=sells,
                                     reference_price=ref_price)
         if match.equilibrium_price is None:
             continue
-        for fill_id, fill_qty, fill_price in match.fills:
-            with ctx.persistence.read() as conn:
-                row = conn.execute(
-                    "SELECT * FROM orders WHERE id = ? AND account_id = ?",
-                    (fill_id, ctx.account_id),
-                ).fetchone()
-            if row is None:
-                continue
-            order = _state.row_to_order(row)
-            try:
-                _limit_fill(ctx, order, fill_price, fill_qty=fill_qty)
-                all_fills.append((fill_id, fill_qty, fill_price))
-                total_matched += fill_qty
-                last_price = fill_price
-            except OrderNoLongerPending:
-                continue
+        order_of = {o.id: o for o in orders}
+        prev_close = (
+            snapshot.prev_close if snapshot is not None
+            else safe_prev_close(ctx, symbol)
+        )
+        try:
+            require_price_in_band(ctx, symbol, match.equilibrium_price,
+                                  prev_close)
+            for fill_id, _, _ in match.fills:
+                leg = order_of[fill_id]
+                _state.require_intraday_entry_open(ctx, symbol, leg.side,
+                                                   leg.product_type)
+        except RETRYABLE_FILL_REFUSALS as e:
+            logger.info("Pre-open auction for %s not applied, its orders "
+                        "stay pending: %s: %s", symbol, type(e).__name__, e)
+            continue
+        applied = _apply_match(ctx, match.fills)
+        if not applied:
+            continue
+        # Each crossed share produces a buy fill AND a sell fill, so
+        # summing every fill double counts. Matched volume is one leg.
+        filled_by_side = {OrderSide.BUY: 0.0, OrderSide.SELL: 0.0}
+        for fill_id, fill_qty, fill_price in applied:
+            filled_by_side[order_of[fill_id].side] += fill_qty
+            last_price = fill_price
+        all_fills.extend(applied)
+        total_matched += max(filled_by_side.values())
 
     return AuctionMatch(
         equilibrium_price=last_price,
         matched_volume=total_matched,
         fills=all_fills,
     )
+
+
+def _apply_match(
+    ctx: BrokerContext,
+    fills: list[tuple[str, float, float]],
+) -> list[tuple[str, float, float]]:
+    """Apply one symbol's matched legs in one transaction, or none.
+
+    Returns the fills written (``[]`` when the match was rolled back).
+    See :func:`run` for what happens when a leg fails. Events the
+    rolled-back legs queued on ``ctx`` are discarded with them, so
+    subscribers never hear of a fill that was not committed.
+    """
+    from ..domain.exceptions import OrderNoLongerPending  # noqa: PLC0415
+    from . import state as _state  # noqa: PLC0415
+    from .limit import fill_in_transaction  # noqa: PLC0415
+
+    now = ctx.now_iso()
+    applied: list[tuple[str, float, float]] = []
+    queued = len(ctx.pending_events)
+    try:
+        with ctx.persistence.transaction() as conn:
+            conn.execute("SAVEPOINT auction_match")
+            failing: str | None = None
+            try:
+                for fill_id, fill_qty, fill_price in fills:
+                    failing = fill_id
+                    _, slice_qty = fill_in_transaction(
+                        ctx, conn, fill_id, fill_price, fill_qty, now,
+                    )
+                    if abs(slice_qty - fill_qty) > 1e-9:
+                        # The leg changed since the match was computed
+                        # (filled in part elsewhere): filling what is
+                        # left would unbalance the cross.
+                        raise OrderNoLongerPending(
+                            f"Order {fill_id} changed since the auction "
+                            f"matched it; skip",
+                        )
+                    applied.append((fill_id, slice_qty, fill_price))
+            except OrderNoLongerPending:
+                _roll_back_match(ctx, conn, queued)
+                applied = []
+            except _state.FILL_REVALIDATION_ERRORS as e:
+                _roll_back_match(ctx, conn, queued)
+                applied = []
+                row = conn.execute(
+                    "SELECT * FROM orders WHERE id = ? AND account_id = ?",
+                    (failing, ctx.account_id),
+                ).fetchone()
+                if row is not None:
+                    _state.reject_at_fill(ctx, conn, _state.row_to_order(row),
+                                          e)
+            conn.execute("RELEASE auction_match")
+    except BaseException:
+        del ctx.pending_events[queued:]
+        raise
+    ctx.drain_pending_events()
+    for fill_id, slice_qty, fill_price in applied:
+        logger.info("AUCTION FILL %s qty=%g @ ₹%.2f", fill_id, slice_qty,
+                    fill_price)
+    return applied
+
+
+def _roll_back_match(ctx: BrokerContext, conn, queued: int) -> None:
+    """Undo the legs written since the match's savepoint, and drop the
+    events they queued."""
+    conn.execute("ROLLBACK TO auction_match")
+    del ctx.pending_events[queued:]

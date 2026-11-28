@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from .base import (
     OHLCV,
@@ -24,6 +24,7 @@ from .base import (
     ProviderCapability,
     ProviderError,
     ProviderInfo,
+    is_valid_price,
 )
 
 logger = logging.getLogger(__name__)
@@ -116,13 +117,20 @@ class YFinanceProvider(MarketDataProvider):
                 # Fall back to the daily history slot.
                 hist = ticker.history(period="1d", auto_adjust=self.auto_adjust)
                 if hist is not None and not hist.empty:
-                    last = float(hist["Close"].iloc[-1])
+                    close = float(hist["Close"].iloc[-1])
+                    # A NaN close (no print yet) is "unknown", not a price.
+                    last = close if is_valid_price(close) else None
                     if "Volume" in hist.columns:
                         with contextlib.suppress(Exception):
                             volume = int(hist["Volume"].iloc[-1])
 
             if last is None:
-                return None  # genuinely unknown symbol
+                # yfinance hides network and rate-limit errors in history()
+                # by default and hands back an empty frame, the same answer
+                # as an unknown symbol. Its switch to raise instead is
+                # process-wide config (or a deprecated argument), which a
+                # library must not flip, so this stays "unknown".
+                return None
 
             return MarketQuote(
                 last=float(last),
@@ -159,13 +167,18 @@ class YFinanceProvider(MarketDataProvider):
 
         try:
             ticker = yf.Ticker(f"{symbol}.{self.suffix}")
+            # ``end`` is inclusive here but exclusive in yfinance, so ask
+            # for one day past it — otherwise start == end yields no bars.
             hist = ticker.history(
-                start=str(start), end=str(end), interval=interval,
+                start=str(start), end=str(end + timedelta(days=1)),
+                interval=interval,
                 auto_adjust=self.auto_adjust,
             )
         except Exception as e:  # noqa: BLE001
             raise ProviderError(f"yfinance history failed: {e}") from e
         if hist is None or hist.empty:
+            # Ambiguous for the same reason as in get_quote: yfinance hides
+            # transport errors as an empty frame by default.
             return []
 
         out: list[OHLCV] = []

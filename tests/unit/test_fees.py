@@ -122,3 +122,17 @@ def test_str_format_includes_all_components(engine: IndianFeeEngine):
     for label in ["Brokerage", "STT", "Exchange", "GST", "SEBI",
                   "Stamp", "DP", "Total"]:
         assert label in s
+
+
+def test_intraday_sell_pays_no_dp_charge(engine: IndianFeeEngine):
+    """DP is a demat debit; intraday never touches the demat."""
+    from papertrade_india import ProductType
+
+    delivery = engine.calculate(OrderSide.SELL, qty=10, price=2500.0,
+                                exchange=Exchange.NSE)
+    intraday = engine.calculate(OrderSide.SELL, qty=10, price=2500.0,
+                                exchange=Exchange.NSE,
+                                product_type=ProductType.INTRADAY)
+    assert delivery.dp_charges == 13.5
+    assert intraday.dp_charges == 0.0
+    assert intraday.total == pytest.approx(delivery.total - 13.5)

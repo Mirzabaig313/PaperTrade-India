@@ -5,6 +5,8 @@ Inject a records list so there's no network/cache I/O.
 
 from __future__ import annotations
 
+import gzip
+
 import pytest
 
 from papertrade_india.providers import (
@@ -82,6 +84,206 @@ def test_corrupt_cache_triggers_redownload(tmp_path, monkeypatch) -> None:
     assert m.resolve("RELIANCE") == "NSE_EQ|INE002A01018"
     # And the cache is now repaired (valid gz written atomically).
     assert cache.read_bytes() == good
+
+
+def _gz(records: list[dict]) -> bytes:
+    import gzip
+    import json as _json
+
+    return gzip.compress(_json.dumps(records).encode())
+
+
+_NEWCO = {"segment": "NSE_EQ", "instrument_type": "EQ",
+          "trading_symbol": "NEWCO", "instrument_key": "NSE_EQ|INE000N01011"}
+_NEWER = {"segment": "NSE_EQ", "instrument_type": "EQ",
+          "trading_symbol": "NEWER", "instrument_key": "NSE_EQ|INE000N01022"}
+
+
+class _Clock:
+    """Injectable wall clock. Seeded from real time so the on-disk cache
+    file's mtime (real time) compares sensibly against it."""
+
+    def __init__(self) -> None:
+        import time
+
+        self.now = time.time()
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _Downloads:
+    """Scripted ``_download``: each call pops the next outcome."""
+
+    def __init__(self, *outcomes: object) -> None:
+        self._outcomes = list(outcomes)
+        self.calls = 0
+
+    def __call__(self) -> bytes:
+        self.calls += 1
+        outcome = self._outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome  # type: ignore[return-value]
+
+
+def test_long_running_resolver_refreshes_after_ttl(tmp_path, monkeypatch) -> None:
+    # Regression: the in-memory index was built once and kept
+    # forever, so a long-running process never saw new listings.
+    clock = _Clock()
+    m = UpstoxInstrumentMaster(
+        cache_path=tmp_path / "instr.json.gz", ttl_seconds=100, clock=clock,
+    )
+    downloads = _Downloads(_gz(_RECORDS), _gz([*_RECORDS, _NEWCO]))
+    monkeypatch.setattr(m, "_download", downloads)
+
+    assert m.resolve("NEWCO") is None  # not listed yet
+    clock.now += 50
+    assert m.resolve("NEWCO") is None  # still within TTL: no refetch
+    assert downloads.calls == 1
+
+    clock.now += 51  # past the TTL
+    assert m.resolve("NEWCO") == "NSE_EQ|INE000N01011"
+    assert downloads.calls == 2
+
+
+def test_failed_refresh_keeps_last_good_index_and_backs_off(
+    tmp_path, monkeypatch,
+) -> None:
+    from papertrade_india.providers import upstox_instruments as ui
+
+    clock = _Clock()
+    m = UpstoxInstrumentMaster(
+        cache_path=tmp_path / "instr.json.gz", ttl_seconds=100, clock=clock,
+    )
+    downloads = _Downloads(
+        _gz([*_RECORDS, _NEWCO]),
+        ProviderError("instrument master download failed: timed out"),
+        _gz([*_RECORDS, _NEWCO, _NEWER]),
+    )
+    monkeypatch.setattr(m, "_download", downloads)
+    assert m.resolve("NEWCO") == "NSE_EQ|INE000N01011"
+
+    clock.now += 101  # expired; the refresh fails
+    assert m.resolve("NEWCO") == "NSE_EQ|INE000N01011"  # last good index
+    assert downloads.calls == 2
+    # Backing off: an immediate retry must not re-download on every call.
+    assert m.resolve("NEWCO") == "NSE_EQ|INE000N01011"
+    assert downloads.calls == 2
+
+    clock.now += ui._REFRESH_RETRY_SECONDS + 1
+    assert m.resolve("NEWER") == "NSE_EQ|INE000N01022"
+    assert downloads.calls == 3
+
+
+def test_refresh_to_empty_index_keeps_last_good(tmp_path, monkeypatch) -> None:
+    clock = _Clock()
+    m = UpstoxInstrumentMaster(
+        cache_path=tmp_path / "instr.json.gz", ttl_seconds=100, clock=clock,
+    )
+    monkeypatch.setattr(m, "_download", _Downloads(_gz(_RECORDS), _gz([])))
+    assert m.resolve("RELIANCE") == "NSE_EQ|INE002A01018"
+    clock.now += 101
+    assert m.resolve("RELIANCE") == "NSE_EQ|INE002A01018"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        _gz([]),  # an empty master
+        _gz([{"segment": "NSE_FO", "trading_symbol": "X", "instrument_key": "K"}]),
+        b"not gzip at all",  # unparseable
+        _gz({"error": "maintenance"}),  # JSON, but not a list of records
+    ],
+    ids=["empty", "no-equities", "not-gzip", "not-a-list"],
+)
+def test_bad_refresh_leaves_disk_cache_untouched(tmp_path, monkeypatch, bad) -> None:
+    # Regression: the refresh wrote the download to disk before checking
+    # it, so a later process re-read the fresh-looking bad file until the
+    # disk TTL ran out.
+    import os
+
+    cache = tmp_path / "instr.json.gz"
+    clock = _Clock()
+    m = UpstoxInstrumentMaster(cache_path=cache, ttl_seconds=100, clock=clock)
+    downloads = _Downloads(_gz(_RECORDS), bad, _gz([*_RECORDS, _NEWCO]))
+    monkeypatch.setattr(m, "_download", downloads)
+    assert m.resolve("RELIANCE") == "NSE_EQ|INE002A01018"
+    good_bytes = cache.read_bytes()
+    # Age the file past the disk TTL so the refresh downloads.
+    os.utime(cache, (clock.now - 200, clock.now - 200))
+    clock.now += 101
+
+    assert m.resolve("RELIANCE") == "NSE_EQ|INE002A01018"  # last good index
+    assert downloads.calls == 2
+    assert cache.read_bytes() == good_bytes  # bad download not written
+
+    # After the back-off the retry downloads again and picks up the good file.
+    from papertrade_india.providers import upstox_instruments as ui
+
+    clock.now += ui._REFRESH_RETRY_SECONDS + 1
+    assert m.resolve("NEWCO") == "NSE_EQ|INE000N01011"
+    assert downloads.calls == 3
+    assert cache.read_bytes() == _gz([*_RECORDS, _NEWCO])
+
+
+@pytest.mark.parametrize(
+    "bad", [_gz([]), _gz({"error": "maintenance"})], ids=["empty", "not-a-list"],
+)
+def test_fresh_but_unusable_cache_file_is_replaced(tmp_path, monkeypatch, bad) -> None:
+    # A cache file left by an older version (written before validation)
+    # is fresh by mtime but useless; it is re-downloaded, not trusted.
+    cache = tmp_path / "instr.json.gz"
+    cache.write_bytes(bad)
+    m = UpstoxInstrumentMaster(cache_path=cache, ttl_seconds=100, clock=_Clock())
+    downloads = _Downloads(_gz(_RECORDS))
+    monkeypatch.setattr(m, "_download", downloads)
+    assert m.resolve("RELIANCE") == "NSE_EQ|INE002A01018"
+    assert downloads.calls == 1
+    assert cache.read_bytes() == _gz(_RECORDS)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        _gz([]),
+        b"not gzip at all",
+        _gz({"error": "maintenance"}),
+        gzip.compress(b"[\"\xff\"]"),  # JSON bytes that are not UTF-8
+    ],
+    ids=["empty", "not-gzip", "not-a-list", "not-utf8"],
+)
+def test_bad_first_download_raises_and_writes_no_cache(
+    tmp_path, monkeypatch, bad,
+) -> None:
+    cache = tmp_path / "instr.json.gz"
+    m = UpstoxInstrumentMaster(cache_path=cache, clock=_Clock())
+    monkeypatch.setattr(m, "_download", _Downloads(bad))
+    with pytest.raises(ProviderError):
+        m.resolve("RELIANCE")
+    assert not cache.exists()
+    assert list(tmp_path.iterdir()) == []  # no temp file left behind either
+
+
+def test_first_load_failure_still_raises(tmp_path, monkeypatch) -> None:
+    m = UpstoxInstrumentMaster(cache_path=tmp_path / "instr.json.gz", clock=_Clock())
+    monkeypatch.setattr(
+        m, "_download", _Downloads(ProviderError("instrument master download failed")),
+    )
+    with pytest.raises(ProviderError, match="download failed"):
+        m.resolve("RELIANCE")
+
+
+def test_injected_records_never_expire(monkeypatch) -> None:
+    clock = _Clock()
+    m = UpstoxInstrumentMaster(records=_RECORDS, ttl_seconds=1, clock=clock)
+
+    def _no_io() -> bytes:
+        raise AssertionError("injected records must not trigger I/O")
+
+    monkeypatch.setattr(m, "_download", _no_io)
+    clock.now += 10_000
+    assert m.resolve("RELIANCE") == "NSE_EQ|INE002A01018"
 
 
 def test_resolver_outage_propagates_as_provider_error() -> None:

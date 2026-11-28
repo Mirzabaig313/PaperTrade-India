@@ -212,3 +212,17 @@ def test_random_ops_all_orders_have_terminal_or_pending_status(tmp_path):
 
     for o in broker.get_orders(limit=10_000):
         assert o.status.value in valid, f"bad status: {o.status}"
+
+
+def test_symbol_case_and_whitespace_variants_share_one_position(broker, stub_provider):
+    """Orders are stored under the normalized symbol (strip + upper), the
+    same identity the symbol master uses, so ``"xyz "`` and ``"XYZ"`` are
+    one position rather than two."""
+    stub_provider.set("XYZ", 100.0)
+    o1 = broker.buy("xyz ", 1)
+    o2 = broker.buy("XYZ", 1)
+    assert o1.symbol == o2.symbol == "XYZ"
+    positions = broker.get_positions()
+    assert [(p.symbol, p.qty) for p in positions] == [("XYZ", 2.0)]
+    broker.sell(" Xyz", 2)
+    assert broker.get_positions() == []

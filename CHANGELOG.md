@@ -7,6 +7,139 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Pre-1.0 releases may include breaking changes in MINOR bumps; each one will
 be called out here.
 
+## [0.1.1] - 2026-11-28
+
+A correctness release with no new features. It adds one data migration
+(schema version 5) that normalizes stored symbols. Back up your SQLite
+database before upgrading: migrations run when the broker opens it.
+
+### Fixed
+
+- **Upgrade data loss.** Upgrading a database created by the first schema
+  version removed its trades and idempotency keys. The migration runner
+  now turns foreign-key enforcement off for the run, checks for
+  violations before each commit and restores the setting afterwards. Rows
+  already lost by an earlier upgrade cannot be restored.
+- **Idempotent submission.** The key is claimed in the same transaction
+  that writes the order. Concurrent requests with one key produce one
+  order. The request fingerprint now covers product type, stop price,
+  target price and exchange.
+- **Partial fills.** A limit fill reads the order inside its write
+  transaction, so overlapping fills no longer lose shares.
+- **Checks at fill time.** Position caps, cash and sellable shares are
+  checked again when a queued order fills. An intraday sell cannot use
+  unsettled delivery shares, and bracket legs follow the same rule as a
+  direct sell.
+- **Market-entry brackets** follow the same session rules as market
+  orders.
+- **Price bands and book depth.** The final execution price is checked
+  against the daily band on every path. A market order is declined when
+  the other side of the book is empty or cannot supply the full quantity.
+- **DAY expiry and cancellation.** A DAY order expires after the close of
+  the session it belongs to. Expiry and `cancel_all_orders()` also stop
+  the remainder of a partially filled order and keep its fills.
+- **Intraday square-off.** Intraday buys are refused between the cutoff
+  and the close. Open intraday exposure is computed from trades, so a
+  failed or interrupted square-off is retried and earlier days are
+  covered.
+- **Quote checks.** One quote snapshot triggers, prices and sizes a fill,
+  and that snapshot is the one checked for freshness and real-time
+  status.
+- **Fees.** The DP charge, flat brokerage and the brokerage cap are
+  charged once per order, not once per partial fill. Intraday sells pay
+  no DP charge.
+- **BSE routing.** A BSE broker uses BSE prices, venue-scoped cache
+  entries and a BSE calendar. Upstox no longer accepts an NSE result for
+  a BSE request.
+- **Invalid prices.** `NaN`, infinite and non-positive prices fall
+  through to the next provider. A seeded close no longer passes
+  `enforce_real_time`.
+- **History.** A one-day Yahoo request returns that day's bar. The
+  composite provider delegates history to a child that supports it.
+- **Depth.** Kite and Dhan quotes carry the full bid and ask ladder.
+- **Circuit breaker.** A half-open probe with an empty answer closes the
+  breaker. The bhavcopy provider raises on transport failures and treats
+  only a missing archive as no data.
+- **Upstox instruments.** The in-memory index refreshes after its TTL and
+  keeps the last good index when a refresh fails.
+- **Pre-open.** Matched volume counts each crossed share once.
+- **Square-off safety.** Intraday square-off sells only shares bought
+  intraday. It recomputes the open balance inside the selling
+  transaction, cancels open intraday bracket exit legs, and a bracket
+  leg cannot sell more than the open intraday shares. Exposure left from
+  an earlier session is closed at the next open. Splits and bonuses are
+  applied to the open intraday balance.
+- **Notional cap.** `max_order_notional` is checked at a buy's own stop
+  or limit price on submission and again at the fill price.
+- **Locked markets.** Limit orders also wait on a locked side. A side is
+  locked when a depth ladder has an empty contra side, or there is no
+  ladder and the last price is at the band limit in the order's
+  direction. Book levels outside the daily band are never traded.
+- **Synthetic book.** A synthetic book never declines a market order on
+  size; the excess is priced at the worst level.
+- **Market-entry brackets** that cannot execute raise what a market
+  order would and write nothing.
+- **Pre-open auction.** All legs of a match are written in one
+  transaction or none, at the equilibrium price with no slippage.
+- **Corporate actions.** Splits and bonuses rescale unsettled T+1 buys,
+  and split events from before a `reset()` no longer affect later
+  trades.
+- **Bracket exits.** After a partial manual sell, an exit leg closes the
+  shares that remain. It used to be rejected.
+- **Auto square-off off.** With `auto_square_off_enabled=False` the
+  watcher never sells intraday shares on its own.
+- **AMO expiry.** An AMO expires when the first session after it was
+  placed closes.
+- **Slippage.** With the book simulator on and no bid or ask, a market
+  fill uses the configured slippage.
+- **`reset()`** clears settlement rows, idempotency keys and the
+  in-memory book queue for the account.
+- **Stored symbols.** Migration 5 rewrites symbols stored before
+  normalization and merges rows that collide. Read helpers and
+  corporate-action entry points normalize the symbol passed in.
+- **Provider failures.** REST and broker providers raise `ProviderError`
+  on malformed or error responses and broken connections, and the
+  composite raises when every child failed. A bhavcopy body that is not
+  the expected CSV raises and is not cached. A bad Upstox instrument
+  download is never written to the disk cache.
+- **Circuit breaker.** The failure-rate rule waits for `min_calls`
+  (default 10), so a fresh breaker no longer opens on its first failure.
+- **Symbols.** Symbols are trimmed and upper-cased on submission and in
+  the symbol master.
+- `papertrade-india migrate` on an unstamped legacy database no longer
+  fails with a nested-transaction error.
+
+### Added
+
+- Exceptions `InsufficientLiquidityError`, `IntradayCutoffError` and
+  `OrderRejectedAtFill`.
+- `PriceFeed(exchange=...)`, `NSECalendar(exchange=..., holidays=...)`,
+  `CompositeProvider.get_history`,
+  `UpstoxInstrumentMaster(clock=...)` and
+  `CircuitBreakerProvider(min_calls=...)`.
+- A warning when an account has filled orders with no trade rows, which
+  is the mark of a database damaged by an earlier upgrade.
+
+### Changed
+
+- A queued order that fails an account check at fill time ends as
+  `REJECTED`, or `CANCELLED` if part of it had filled. An order with
+  insufficient cash used to stay pending.
+- A queued order refused for a stale quote, the price band, liquidity or
+  the intraday cutoff stays open and is retried.
+- A market order is declined when real provider depth cannot supply it
+  and no synthetic levels are configured, or when its side is locked.
+- Default brokers on a feed with no bid or ask now pay the configured
+  slippage (5 bps by default) where they used to fill at the last price.
+- A market-entry bracket that cannot execute raises. It used to return a
+  rejected parent order.
+- `CompositeProvider.get_quote` can raise `ProviderError`. `PriceFeed`
+  catches it and moves to the next provider.
+- A delivery sell cannot use shares bought intraday on the same day.
+- Without BSE holiday data, a BSE calendar uses the NSE dates.
+- The session rules for DAY expiry and the intraday cutoff apply only
+  with `enforce_market_hours=True`.
+
 ## [Unreleased]
 
 ### Architecture refactor (internal, no public API changes)

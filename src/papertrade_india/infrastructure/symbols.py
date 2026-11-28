@@ -80,6 +80,7 @@ class SymbolMaster:
         symbol: str,
         exchange: Exchange,
     ) -> SymbolEntry | None:
+        symbol = normalize_symbol(symbol)
         row = conn.execute(
             "SELECT symbol, exchange, name, isin, lot_size, delisted_at, "
             "tick_size, daily_band_pct "
@@ -156,6 +157,7 @@ class SymbolMaster:
         the signal to fall back to the broker's
         :class:`MicrostructureConfig` defaults at validate time.
         """
+        symbol = normalize_symbol(symbol)
         now = datetime.now(IST).isoformat()
         conn.execute(
             "INSERT INTO symbols (symbol, exchange, name, isin, "
@@ -180,6 +182,7 @@ class SymbolMaster:
         when: datetime | None = None,
     ) -> bool:
         """Mark a symbol delisted. Returns True if a row was updated."""
+        symbol = normalize_symbol(symbol)
         ts = (when or datetime.now(IST)).isoformat()
         cur = conn.execute(
             "UPDATE symbols SET delisted_at = ? "
@@ -195,6 +198,7 @@ class SymbolMaster:
         exchange: Exchange,
     ) -> bool:
         """Clear the delisted flag. Returns True if a row was updated."""
+        symbol = normalize_symbol(symbol)
         cur = conn.execute(
             "UPDATE symbols SET delisted_at = NULL "
             "WHERE symbol = ? AND exchange = ? AND delisted_at IS NOT NULL",
@@ -222,7 +226,7 @@ class SymbolMaster:
                     f"CSV must have a 'symbol' column. Got: {reader.fieldnames}"
                 )
             for row in reader:
-                sym = (row.get("symbol") or "").strip().upper()
+                sym = normalize_symbol(row.get("symbol") or "")
                 if not sym:
                     continue
                 self.upsert(
@@ -264,6 +268,16 @@ class SymbolMaster:
                 f"Symbol {symbol!r} on {exchange.value} was delisted at "
                 f"{entry.delisted_at.isoformat()}"
             )
+
+
+def normalize_symbol(symbol: str) -> str:
+    """Canonical identity for a symbol: surrounding whitespace stripped,
+    upper-cased. Every read and write in the master goes through this so
+    ``xyz`` and `` XYZ `` are the same row as ``XYZ`` — the same identity
+    price providers resolve to — and a case variant can never pass as an
+    unknown (lenient-mode tradeable) symbol when ``XYZ`` is delisted.
+    """
+    return symbol.strip().upper()
 
 
 def _parse_optional_float(s: str | None) -> float | None:

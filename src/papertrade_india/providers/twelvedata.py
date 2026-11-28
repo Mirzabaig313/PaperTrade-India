@@ -20,7 +20,8 @@ import os
 import urllib.parse
 import urllib.request
 from datetime import date, datetime
-from urllib.error import HTTPError, URLError
+from http.client import HTTPException
+from urllib.error import HTTPError
 
 from .base import (
     OHLCV,
@@ -83,13 +84,15 @@ class TwelveDataProvider(MarketDataProvider):
                 body = resp.read().decode("utf-8", errors="replace")
         except HTTPError as e:
             raise ProviderError(f"twelvedata HTTP {e.code}") from e
-        except (URLError, TimeoutError) as e:
+        except (OSError, HTTPException) as e:  # URLError, timeouts, resets, truncated reads
             raise ProviderError(f"twelvedata fetch failed: {e}") from e
         try:
             data = json.loads(body)
         except json.JSONDecodeError as e:
             raise ProviderError(f"twelvedata non-JSON: {body[:200]}") from e
-        if isinstance(data, dict) and data.get("status") == "error":
+        if not isinstance(data, dict):
+            raise ProviderError(f"twelvedata returned an unexpected body: {body[:200]}")
+        if data.get("status") == "error":
             code = data.get("code")
             msg = data.get("message", "unknown")
             if code == 404:
@@ -147,6 +150,8 @@ class TwelveDataProvider(MarketDataProvider):
                 "outputsize": "5000",
             },
         )
+        if data and "values" not in data:
+            raise ProviderError(f"twelvedata returned an unexpected history body: {list(data)[:5]}")
         out: list[OHLCV] = []
         for row in data.get("values", []) or []:
             try:

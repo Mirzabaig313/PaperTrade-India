@@ -54,8 +54,8 @@ def _broker_with_rich_quotes(
     **broker_kwargs,
 ) -> IndiaPaperBroker:
     feed = PriceFeed(providers=[_StubRichProvider(quotes)], short_cache_ttl_seconds=0)
+    broker_kwargs.setdefault("initial_capital", 1_000_000)
     return IndiaPaperBroker(
-        initial_capital=1_000_000,
         db_path=tmp_path / "rich.db",
         price_feed=feed,
         enforce_market_hours=False,
@@ -219,16 +219,51 @@ class TestOrderBookImpact:
         }
         broker = _broker_with_rich_quotes(
             tmp_path, quotes,
+            initial_capital=2_000_000,  # room for both orders below
             order_book_config=OrderBookConfig(
                 enabled=True, levels=5, depth_pct_of_adv=0.01, shape_decay=0.5,
             ),
         )
-        # 1% of 10k = 100 at touch. A 250-share order walks past level 0.
-        order = broker.buy("RELIANCE", 250)
+        # 1% of 10k = 100 at touch, then 50, 25, 12, 6: 193 shares in
+        # five levels. A 150-share order walks past level 0.
+        order = broker.buy("RELIANCE", 150)
         # VWAP must be > best ask (2500.05) due to walking.
         assert order.filled_avg_price > 2500.05
         # And not above the 5th level (2500.05 + 4 * 0.05 = 2500.25).
         assert order.filled_avg_price < 2500.25
+        # 250 shares is more than the synthetic book's 193. A fully
+        # synthetic book is a price-impact model, not evidence that
+        # liquidity is missing, so the order fills: the 193 modelled
+        # shares at their levels and the other 57 at the worst level.
+        big = broker.buy("RELIANCE", 250)
+        assert big.filled_qty == 250
+        walked = (100 * 2500.05 + 50 * 2500.10 + 25 * 2500.15
+                  + 12 * 2500.20 + 6 * 2500.25)
+        expected = (walked + 57 * 2500.25) / 250
+        assert big.filled_avg_price == pytest.approx(expected, abs=1e-6)
+
+    def test_book_on_without_bid_or_ask_falls_back_to_slippage(
+        self, tmp_path,
+    ) -> None:
+        # No bid and no ask: there is no book to walk, so the configured
+        # slippage applies, exactly as with the book simulator off.
+        from papertrade_india import SlippageConfig
+
+        quotes = {
+            "RELIANCE": MarketQuote(
+                last=2500.0, timestamp=datetime.now(), source="t",
+            ),
+        }
+        broker = _broker_with_rich_quotes(
+            tmp_path, quotes,
+            order_book_config=OrderBookConfig(enabled=True),
+            slippage_config=SlippageConfig(bps=10.0),
+            latency_config=LatencyConfig(submit_ms_mean=0.0),
+            rejection_config=RejectionConfig(rate=0.0),
+            enforce_fresh_prices=False,
+        )
+        order = broker.buy("RELIANCE", 4)
+        assert order.filled_avg_price == pytest.approx(2502.5)
 
     def test_queue_position_tracked_for_limits(self, tmp_path) -> None:
         from papertrade_india.domain.models import OrderSide, OrderType
@@ -254,3 +289,24 @@ class TestOrderBookImpact:
         )
         assert pos is not None
         assert pos > 0  # there's other size ahead in the book
+
+
+def test_reset_empties_the_order_book_queue(tmp_path) -> None:
+    # Queue entries belong to resting orders. A reset deletes those
+    # orders, so their place in the queue must go with them.
+    quotes = {
+        "RELIANCE": MarketQuote(
+            last=2500.0, timestamp=datetime.now(),
+            bid=2499.95, ask=2500.05, volume=10_000_000, source="t",
+        ),
+    }
+    broker = _broker_with_rich_quotes(tmp_path, quotes)
+    broker.buy("RELIANCE", 10, limit_price=2400.0)
+    # Seed the queue directly: whether a resting order lands on a tracked
+    # level depends on the book model, which is not what this test is about.
+    broker._book_sim._queue[("RELIANCE", "buy", 2400.0)] = 50
+
+    broker.reset()
+
+    assert broker._book_sim._queue == {}
+    assert broker.get_orders() == []

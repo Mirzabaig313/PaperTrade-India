@@ -145,3 +145,38 @@ def test_market_closed_error_mentions_current_phase(tmp_path, price_feed):
     )
     with pytest.raises(MarketClosedError, match="pre_open"):
         broker.buy("RELIANCE", 1)
+
+
+# ── Which session an order belongs to ────────────────────────────────
+
+
+def test_session_date_is_same_day_up_to_the_close(cal_no_holidays):
+    from datetime import date
+
+    cal = cal_no_holidays
+    assert cal.session_date_for(datetime(2026, 1, 27, 8, 0, tzinfo=IST)) == date(2026, 1, 27)
+    assert cal.session_date_for(datetime(2026, 1, 27, 15, 30, tzinfo=IST)) == date(2026, 1, 27)
+
+
+def test_session_date_after_close_is_next_trading_day(cal_no_holidays):
+    from datetime import date
+
+    cal = cal_no_holidays
+    assert cal.session_date_for(datetime(2026, 1, 27, 15, 31, tzinfo=IST)) == date(2026, 1, 28)
+    # Friday evening and Saturday both belong to Monday.
+    assert cal.session_date_for(datetime(2026, 1, 30, 18, 0, tzinfo=IST)) == date(2026, 2, 2)
+    assert cal.session_date_for(datetime(2026, 1, 31, 11, 0, tzinfo=IST)) == date(2026, 2, 2)
+
+
+def test_session_date_skips_holidays_and_reads_naive_as_ist(tmp_path):
+    from datetime import date
+
+    holidays_dir = tmp_path / "h"
+    holidays_dir.mkdir()
+    (holidays_dir / "nse_holidays_2026.json").write_text(
+        json.dumps({"year": 2026, "holidays": ["2026-01-28"]})
+    )
+    cal = NSECalendar(holidays_dir=holidays_dir)
+    assert cal.session_date_for(datetime(2026, 1, 27, 16, 0)) == date(2026, 1, 29)
+    assert cal.session_date_for(datetime(2026, 1, 28, 10, 0)) == date(2026, 1, 29)
+    assert cal.session_close(date(2026, 1, 29)) == datetime(2026, 1, 29, 15, 30, tzinfo=IST)

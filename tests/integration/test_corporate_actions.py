@@ -156,3 +156,377 @@ def test_dividend_after_split_uses_post_split_qty(broker, stub_provider):
     cash_after = broker.get_account().cash
     # Post-split qty = 20; dividend = 20 * 5 = ₹100.
     assert cash_after - cash_before == pytest.approx(100.0)
+
+
+# ── Splits and bonuses while intraday shares are open ─────────────────
+
+
+def _intraday_broker(tmp_path, price_feed, clock, account_id="ca"):
+    """T+1 broker with exact prices on a replay clock (no session rules)."""
+    from papertrade_india import (
+        IndiaPaperBroker,
+        LatencyConfig,
+        OrderBookConfig,
+        RejectionConfig,
+        SettlementConfig,
+        SettlementMode,
+        SlippageConfig,
+    )
+
+    return IndiaPaperBroker(
+        initial_capital=1_000_000,
+        db_path=tmp_path / "ca_intraday.db",
+        account_id=account_id,
+        price_feed=price_feed,
+        enforce_market_hours=False,
+        enforce_fresh_prices=False,
+        clock=clock,
+        settlement_config=SettlementConfig(mode=SettlementMode.T_PLUS_1),
+        order_book_config=OrderBookConfig(enabled=False),
+        slippage_config=SlippageConfig(bps=0.0),
+        latency_config=LatencyConfig(submit_ms_mean=0.0),
+        rejection_config=RejectionConfig(rate=0.0),
+    )
+
+
+def _settled_delivery(broker, clock, symbol, qty):
+    """Buy ``qty`` DELIVERY shares on Fri 22 May and settle them by Mon."""
+    from datetime import datetime
+
+    clock.set(datetime(2026, 5, 22, 10, 0))
+    broker.buy(symbol, qty)
+    clock.set(datetime(2026, 5, 25, 10, 0))
+    broker.settle_due()
+
+
+def test_forward_split_scales_open_intraday_shares(
+    tmp_path, price_feed, stub_provider,
+):
+    """10 intraday shares become 20 in a 2:1 split; all 20 are squared
+    off, none silently turn deliverable."""
+    from datetime import datetime
+
+    from papertrade_india import ProductType
+    from papertrade_india.infrastructure.clock import ReplayClock
+
+    clock = ReplayClock(datetime(2026, 5, 22, 10, 0))
+    broker = _intraday_broker(tmp_path, price_feed, clock)
+    _settled_delivery(broker, clock, "RELIANCE", 4)
+    broker.buy("RELIANCE", 10, product_type=ProductType.INTRADAY)
+    clock.set(datetime(2026, 5, 25, 10, 5))
+    broker.apply_split("RELIANCE", ratio_num=2, ratio_den=1)
+    assert broker.get_position("RELIANCE").qty == pytest.approx(28)
+
+    clock.set(datetime(2026, 5, 25, 15, 16))
+    assert broker.square_off_intraday() == 1
+    assert broker.get_position("RELIANCE").qty == pytest.approx(8)
+    assert broker.square_off_intraday() == 0
+
+
+def test_reverse_split_scales_open_intraday_shares(
+    tmp_path, price_feed, stub_provider,
+):
+    """10 intraday + 10 delivery shares, then a 1:2 reverse split: 5 of
+    the 10 remaining shares are intraday, and the square-off must not
+    sell the 5 delivery shares."""
+    from datetime import datetime
+
+    from papertrade_india import ProductType
+    from papertrade_india.infrastructure.clock import ReplayClock
+
+    clock = ReplayClock(datetime(2026, 5, 22, 10, 0))
+    broker = _intraday_broker(tmp_path, price_feed, clock)
+    _settled_delivery(broker, clock, "RELIANCE", 10)
+    broker.buy("RELIANCE", 10, product_type=ProductType.INTRADAY)
+    clock.set(datetime(2026, 5, 25, 10, 5))
+    broker.apply_split("RELIANCE", ratio_num=1, ratio_den=2)
+    assert broker.get_position("RELIANCE").qty == pytest.approx(10)
+
+    clock.set(datetime(2026, 5, 25, 15, 16))
+    assert broker.square_off_intraday() == 1
+    assert broker.get_position("RELIANCE").qty == pytest.approx(5)
+
+
+def test_bonus_scales_open_intraday_shares(tmp_path, price_feed, stub_provider):
+    from datetime import datetime
+
+    from papertrade_india import ProductType
+    from papertrade_india.infrastructure.clock import ReplayClock
+
+    clock = ReplayClock(datetime(2026, 5, 22, 10, 0))
+    broker = _intraday_broker(tmp_path, price_feed, clock)
+    _settled_delivery(broker, clock, "INFY", 2)
+    broker.buy("INFY", 6, product_type=ProductType.INTRADAY)
+    clock.set(datetime(2026, 5, 25, 10, 5))
+    broker.apply_bonus("INFY", ratio_num=1, ratio_den=2)  # 1 new per 2 held
+    assert broker.get_position("INFY").qty == pytest.approx(12)
+
+    clock.set(datetime(2026, 5, 25, 15, 16))
+    assert broker.square_off_intraday() == 1
+    assert broker.get_position("INFY").qty == pytest.approx(3)
+
+
+def test_intraday_bought_after_a_split_is_not_rescaled(
+    tmp_path, price_feed, stub_provider,
+):
+    from datetime import datetime
+
+    from papertrade_india import ProductType
+    from papertrade_india.infrastructure.clock import ReplayClock
+
+    clock = ReplayClock(datetime(2026, 5, 22, 10, 0))
+    broker = _intraday_broker(tmp_path, price_feed, clock)
+    _settled_delivery(broker, clock, "RELIANCE", 4)
+    broker.apply_split("RELIANCE", ratio_num=2, ratio_den=1)  # 4 -> 8
+    clock.set(datetime(2026, 5, 25, 10, 5))
+    broker.buy("RELIANCE", 3, product_type=ProductType.INTRADAY)
+
+    clock.set(datetime(2026, 5, 25, 15, 16))
+    assert broker.square_off_intraday() == 1
+    assert broker.get_position("RELIANCE").qty == pytest.approx(8)
+
+
+def test_trade_and_split_at_the_same_instant_replay_the_trade_first(
+    tmp_path, price_feed, stub_provider,
+):
+    """With a frozen clock a buy and a split can share a timestamp. The
+    split records the last trade it saw, so the buy committed before it
+    is rescaled (and a buy committed after it is not; see the tests
+    below)."""
+    from datetime import datetime
+
+    from papertrade_india import ProductType
+    from papertrade_india.infrastructure.clock import ReplayClock
+
+    clock = ReplayClock(datetime(2026, 5, 22, 10, 0))
+    broker = _intraday_broker(tmp_path, price_feed, clock)
+    _settled_delivery(broker, clock, "RELIANCE", 4)
+    broker.buy("RELIANCE", 10, product_type=ProductType.INTRADAY)
+    broker.apply_split("RELIANCE", ratio_num=2, ratio_den=1)  # same instant
+
+    clock.set(datetime(2026, 5, 25, 15, 16))
+    assert broker.square_off_intraday() == 1
+    assert broker.get_position("RELIANCE").qty == pytest.approx(8)
+
+
+def test_split_applied_on_another_account_does_not_rescale_this_one(
+    tmp_path, price_feed, stub_provider,
+):
+    """Splits are applied per account (only the calling account's
+    position is rescaled), so another account's split must not change
+    this account's open intraday shares."""
+    from datetime import datetime
+
+    from papertrade_india import ProductType
+    from papertrade_india.infrastructure.clock import ReplayClock
+
+    clock = ReplayClock(datetime(2026, 5, 22, 10, 0))
+    mine = _intraday_broker(tmp_path, price_feed, clock, account_id="mine")
+    other = _intraday_broker(tmp_path, price_feed, clock, account_id="other")
+    _settled_delivery(mine, clock, "RELIANCE", 4)
+    mine.buy("RELIANCE", 10, product_type=ProductType.INTRADAY)
+    other.buy("RELIANCE", 1, product_type=ProductType.INTRADAY)
+    clock.set(datetime(2026, 5, 25, 10, 5))
+    other.apply_split("RELIANCE", ratio_num=2, ratio_den=1)
+
+    clock.set(datetime(2026, 5, 25, 15, 16))
+    assert mine.square_off_intraday() == 1
+    assert mine.get_position("RELIANCE").qty == pytest.approx(4)
+
+
+def test_intraday_buy_after_a_split_at_the_same_instant_is_not_rescaled(
+    tmp_path, price_feed, stub_provider,
+):
+    """Split-then-buy at one frozen instant: the split happened before
+    the buy, so the 10 intraday shares stay 10 and the square-off leaves
+    all 200 delivery shares alone."""
+    from datetime import datetime
+
+    from papertrade_india import ProductType
+    from papertrade_india.infrastructure.clock import ReplayClock
+
+    clock = ReplayClock(datetime(2026, 5, 22, 10, 0))
+    broker = _intraday_broker(tmp_path, price_feed, clock)
+    _settled_delivery(broker, clock, "RELIANCE", 100)
+    broker.apply_split("RELIANCE", ratio_num=2, ratio_den=1)  # 100 -> 200
+    broker.buy("RELIANCE", 10, product_type=ProductType.INTRADAY)
+    assert broker.get_position("RELIANCE").qty == pytest.approx(210)
+
+    clock.set(datetime(2026, 5, 25, 15, 16))
+    assert broker.square_off_intraday() == 1
+    assert broker.get_position("RELIANCE").qty == pytest.approx(200)
+
+
+def test_buy_split_and_sell_at_one_instant_replay_in_commit_order(
+    tmp_path, price_feed, stub_provider,
+):
+    """Buy 10 intraday, split 2:1, sell 5 intraday, all at one instant:
+    15 intraday shares are left open (20 after the split, minus 5), not
+    10 (sell first, then double)."""
+    from datetime import datetime
+
+    from papertrade_india import ProductType
+    from papertrade_india.infrastructure.clock import ReplayClock
+    from papertrade_india.orders import state as _state
+
+    clock = ReplayClock(datetime(2026, 5, 22, 10, 0))
+    broker = _intraday_broker(tmp_path, price_feed, clock)
+    _settled_delivery(broker, clock, "RELIANCE", 4)
+    broker.buy("RELIANCE", 10, product_type=ProductType.INTRADAY)
+    broker.apply_split("RELIANCE", ratio_num=2, ratio_den=1)  # 14 -> 28
+    broker.sell("RELIANCE", 5, product_type=ProductType.INTRADAY)
+    with broker.persistence.read() as conn:
+        assert _state.intraday_open_qty(
+            broker._ctx, conn, "RELIANCE",
+        ) == pytest.approx(15)
+
+    clock.set(datetime(2026, 5, 25, 15, 16))
+    assert broker.square_off_intraday() == 1
+    assert broker.get_position("RELIANCE").qty == pytest.approx(8)
+
+
+def test_split_from_before_a_reset_does_not_rescale_later_intraday_shares(
+    tmp_path, price_feed, stub_provider,
+):
+    """A backtest re-run on the same account with an earlier clock: the
+    first run's split (dated after the second run's trades) belongs to
+    history the reset wiped and must not double the new intraday buy."""
+    from datetime import datetime
+
+    from papertrade_india import ProductType
+    from papertrade_india.infrastructure.clock import ReplayClock
+
+    first = _intraday_broker(
+        tmp_path, price_feed, ReplayClock(datetime(2026, 3, 2, 10, 0)),
+    )
+    first.buy("RELIANCE", 100)
+    first.buy("RELIANCE", 10, product_type=ProductType.INTRADAY)
+    first.sell("RELIANCE", 10, product_type=ProductType.INTRADAY)
+    first.apply_split("RELIANCE", ratio_num=2, ratio_den=1)
+    first.reset(initial_capital=1_000_000)
+
+    clock = ReplayClock(datetime(2026, 1, 30, 10, 0))
+    second = _intraday_broker(tmp_path, price_feed, clock)
+    second.buy("RELIANCE", 100)
+    clock.set(datetime(2026, 2, 2, 10, 0))
+    second.settle_due()
+    second.buy("RELIANCE", 10, product_type=ProductType.INTRADAY)
+    assert second.get_position("RELIANCE").qty == pytest.approx(110)
+
+    clock.set(datetime(2026, 2, 2, 15, 16))
+    assert second.square_off_intraday() == 1
+    assert second.get_position("RELIANCE").qty == pytest.approx(100)
+
+
+def test_split_event_with_an_unnormalized_symbol_still_rescales(
+    tmp_path, price_feed, stub_provider,
+):
+    """A split event stored before symbols were normalized names the
+    symbol in lower case (and, being old, records no trade mark). It
+    still rescales the open intraday shares now keyed in upper case."""
+    import json
+    from datetime import datetime
+
+    from papertrade_india import ProductType
+    from papertrade_india.infrastructure.clock import ReplayClock
+
+    clock = ReplayClock(datetime(2026, 5, 22, 10, 0))
+    broker = _intraday_broker(tmp_path, price_feed, clock)
+    _settled_delivery(broker, clock, "RELIANCE", 4)
+    broker.buy("RELIANCE", 10, product_type=ProductType.INTRADAY)
+    with broker.persistence.transaction() as conn:
+        conn.execute(
+            "INSERT INTO events (id, account_id, event_type, payload, "
+            "recorded_at) VALUES ('oldsplit', ?, 'corporate_action', ?, ?)",
+            (broker.account_id,
+             json.dumps({"type": "split", "symbol": "reliance",
+                         "ratio_num": 2, "ratio_den": 1,
+                         "old_qty": 14, "new_qty": 28}),
+             datetime(2026, 5, 25, 10, 5).isoformat()),
+        )
+        conn.execute(
+            "UPDATE positions SET qty = 28 "
+            "WHERE account_id = ? AND symbol = 'RELIANCE'",
+            (broker.account_id,),
+        )
+
+    clock.set(datetime(2026, 5, 25, 15, 16))
+    assert broker.square_off_intraday() == 1
+    assert broker.get_position("RELIANCE").qty == pytest.approx(8)
+
+
+# ── Splits and bonuses with T+1 delivery buys still unsettled ─────────
+
+
+def _unsettled(broker, symbol):
+    with broker.persistence.read() as conn:
+        return broker.settlement.unsettled_buy_qty(
+            conn, account_id=broker.account_id, symbol=symbol,
+            as_of=broker.clock.now().date(),
+        )
+
+
+def test_forward_split_rescales_unsettled_delivery_buys(
+    tmp_path, price_feed, stub_provider,
+):
+    """Buy 100 for delivery today, split 2:1: all 200 shares are still
+    undelivered, so no delivery sell may take any of them."""
+    from datetime import datetime
+
+    from papertrade_india import InsufficientSharesError
+    from papertrade_india.infrastructure.clock import ReplayClock
+
+    clock = ReplayClock(datetime(2026, 5, 25, 10, 0))
+    broker = _intraday_broker(tmp_path, price_feed, clock)
+    broker.buy("RELIANCE", 100)
+    broker.apply_split("RELIANCE", ratio_num=2, ratio_den=1)
+    assert broker.get_position("RELIANCE").qty == pytest.approx(200)
+    assert _unsettled(broker, "RELIANCE") == pytest.approx(200)
+    with pytest.raises(InsufficientSharesError):
+        broker.sell("RELIANCE", 1)
+
+    clock.set(datetime(2026, 5, 26, 10, 0))
+    broker.settle_due()
+    assert broker.sell("RELIANCE", 200).filled_qty == pytest.approx(200)
+
+
+def test_reverse_split_rescales_unsettled_delivery_buys(
+    tmp_path, price_feed, stub_provider,
+):
+    """100 unsettled delivery + 10 intraday shares, then a 1:2 reverse
+    split: 50 unsettled and 5 intraday remain, and the square-off can
+    still close the 5 intraday shares."""
+    from datetime import datetime
+
+    from papertrade_india import ProductType
+    from papertrade_india.infrastructure.clock import ReplayClock
+
+    clock = ReplayClock(datetime(2026, 5, 25, 10, 0))
+    broker = _intraday_broker(tmp_path, price_feed, clock)
+    broker.buy("RELIANCE", 100)
+    broker.buy("RELIANCE", 10, product_type=ProductType.INTRADAY)
+    clock.set(datetime(2026, 5, 25, 10, 5))
+    broker.apply_split("RELIANCE", ratio_num=1, ratio_den=2)
+    assert broker.get_position("RELIANCE").qty == pytest.approx(55)
+    assert _unsettled(broker, "RELIANCE") == pytest.approx(50)
+
+    clock.set(datetime(2026, 5, 25, 15, 16))
+    assert broker.square_off_intraday() == 1
+    assert broker.get_position("RELIANCE").qty == pytest.approx(50)
+
+
+def test_split_rescales_only_this_accounts_unsettled_buys(
+    tmp_path, price_feed, stub_provider,
+):
+    from datetime import datetime
+
+    from papertrade_india.infrastructure.clock import ReplayClock
+
+    clock = ReplayClock(datetime(2026, 5, 25, 10, 0))
+    mine = _intraday_broker(tmp_path, price_feed, clock, account_id="mine")
+    other = _intraday_broker(tmp_path, price_feed, clock, account_id="other")
+    mine.buy("RELIANCE", 10)
+    other.buy("RELIANCE", 10)
+    mine.apply_split("RELIANCE", ratio_num=2, ratio_den=1)
+    assert _unsettled(mine, "RELIANCE") == pytest.approx(20)
+    assert _unsettled(other, "RELIANCE") == pytest.approx(10)

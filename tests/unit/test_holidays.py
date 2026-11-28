@@ -5,7 +5,9 @@ Inject API rows so there's no network/disk I/O.
 
 from __future__ import annotations
 
+import json
 from datetime import date
+from pathlib import Path
 
 from papertrade_india import NSECalendar, UpstoxHolidayProvider
 
@@ -69,3 +71,52 @@ def test_default_calendar_is_offline() -> None:
     # No provider → no network, bundled JSON only (hermetic default).
     cal = NSECalendar()
     assert isinstance(cal.is_trading_day(date(2026, 1, 27)), bool)
+
+
+# ── Venue-aware calendar ─────────────────────────────────────────
+
+_BSE_ONLY = date(2026, 3, 6)  # a Friday; BSE-only in the fixture rows
+
+
+def _write(d: Path, name: str, days: list[date]) -> None:
+    (d / name).write_text(json.dumps({"holidays": [x.isoformat() for x in days]}))
+
+
+def test_bse_calendar_reads_bse_holiday_files(tmp_path: Path) -> None:
+    _write(tmp_path, "nse_holidays_2026.json", [date(2026, 1, 26)])
+    _write(tmp_path, "bse_holidays_2026.json", [date(2026, 1, 26), _BSE_ONLY])
+    nse = NSECalendar(holidays_dir=tmp_path)
+    bse = NSECalendar(holidays_dir=tmp_path, exchange="BSE")
+    assert nse.is_trading_day(_BSE_ONLY)
+    assert not bse.is_trading_day(_BSE_ONLY)
+    assert not bse.is_trading_day(date(2026, 1, 26))
+
+
+def test_bse_calendar_without_bse_files_falls_back_to_nse_list(tmp_path: Path) -> None:
+    _write(tmp_path, "nse_holidays_2026.json", [date(2026, 1, 26)])
+    bse = NSECalendar(holidays_dir=tmp_path, exchange="BSE")
+    assert bse.exchange == "BSE"
+    assert not bse.is_trading_day(date(2026, 1, 26))
+    assert bse.is_trading_day(_BSE_ONLY)
+
+
+def test_injected_holidays_are_added_and_survive_reload(tmp_path: Path) -> None:
+    _write(tmp_path, "nse_holidays_2026.json", [])
+    bse = NSECalendar(holidays_dir=tmp_path, exchange="BSE", holidays={_BSE_ONLY})
+    assert not bse.is_trading_day(_BSE_ONLY)
+    bse.reload()
+    assert not bse.is_trading_day(_BSE_ONLY)
+
+
+def test_bse_calendar_with_live_bse_provider(tmp_path: Path) -> None:
+    _write(tmp_path, "nse_holidays_2026.json", [])
+    provider = UpstoxHolidayProvider(exchange="BSE", rows=_ROWS)
+    bse = NSECalendar(holidays_dir=tmp_path, exchange="BSE", holiday_provider=provider)
+    assert not bse.is_trading_day(_BSE_ONLY)
+
+
+def test_nse_default_calendar_unchanged() -> None:
+    # Bundled NSE data still loads by default (Republic Day 2026).
+    cal = NSECalendar()
+    assert cal.exchange == "NSE"
+    assert not cal.is_trading_day(date(2026, 1, 26))

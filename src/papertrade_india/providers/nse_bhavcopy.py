@@ -11,6 +11,15 @@ NSE rate-limits and occasionally requires a cookie; this provider keeps
 its surface narrow (single-day fetch, in-memory cache) and lets the
 circuit breaker handle hostile responses.
 
+Missing versus failed: an HTTP 404 means the dated archive does not
+exist (weekend, holiday, not yet published) and is an empty result, so
+quotes walk back a day and history skips the date. Every other failure
+(network error, timeout, 5xx, 403/429 blocks) raises
+:class:`ProviderError` straight away, without walking back, so a circuit
+breaker can count it and a timeout on today's file never silently serves
+an older close. So does an HTTP 200 whose body is not the bhavcopy CSV
+(for example an HTML block page); it is never cached.
+
 Real-time? No — the bhavcopy is published after the session closes.
 ``MarketQuote.is_real_time`` is ``False`` and ``is_stale`` semantics in
 the broker treat it as cache-grade.
@@ -23,8 +32,9 @@ import io
 import logging
 import urllib.request
 from datetime import date, datetime, timedelta
+from http.client import HTTPException
 from threading import RLock
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 
 from .base import (
     OHLCV,
@@ -54,6 +64,15 @@ _HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
     "Referer": "https://www.nseindia.com/",
 }
+
+
+class _ArchiveMissingError(ProviderError):
+    """The dated bhavcopy does not exist (HTTP 404): an empty result.
+
+    Private to this module. Callers here catch it and move on; anything
+    else derived from :class:`ProviderError` is a real transport failure
+    and propagates.
+    """
 
 
 class NSEBhavcopyProvider(MarketDataProvider):
@@ -101,8 +120,8 @@ class NSEBhavcopyProvider(MarketDataProvider):
             d = date.today() - timedelta(days=days_back)
             try:
                 table = self._load(d)
-            except ProviderError:
-                # The dated copy may not exist (weekend/holiday) — try earlier.
+            except _ArchiveMissingError:
+                # The dated copy doesn't exist (weekend/holiday) — try earlier.
                 continue
             row = table.get(symbol.upper())
             if row is None:
@@ -127,6 +146,14 @@ class NSEBhavcopyProvider(MarketDataProvider):
         end: date,
         interval: str = "1d",
     ) -> list[OHLCV]:
+        """Daily bars for ``symbol`` from one bhavcopy per date in the range.
+
+        Dates whose archive is missing (404) are skipped. Any other
+        failure raises :class:`ProviderError` and the partial series is
+        discarded, because a silently short history is worse than none.
+        Every date fetched before the failure stays in the per-date
+        cache, so a retry downloads only the dates not yet fetched.
+        """
         if interval != "1d":
             return []
         out: list[OHLCV] = []
@@ -134,7 +161,7 @@ class NSEBhavcopyProvider(MarketDataProvider):
         while d <= end:
             try:
                 table = self._load(d)
-            except ProviderError:
+            except _ArchiveMissingError:
                 d += timedelta(days=1)
                 continue
             row = table.get(symbol.upper())
@@ -172,8 +199,10 @@ class NSEBhavcopyProvider(MarketDataProvider):
             with urllib.request.urlopen(req, timeout=self._timeout) as resp:  # noqa: S310
                 return resp.read().decode("utf-8", errors="replace")
         except HTTPError as e:
+            if e.code == 404:
+                raise _ArchiveMissingError(f"NSE bhavcopy not published: {url}") from e
             raise ProviderError(f"NSE bhavcopy HTTP {e.code}: {url}") from e
-        except (URLError, TimeoutError) as e:
+        except (OSError, HTTPException) as e:  # URLError, timeouts, resets, truncated reads
             raise ProviderError(f"NSE bhavcopy fetch failed: {e}") from e
 
     @staticmethod
@@ -182,9 +211,19 @@ class NSEBhavcopyProvider(MarketDataProvider):
 
         The columns are space-padded (``" SYMBOL"``) and named in upper
         case in the canonical layout. We only keep the EQ series rows.
+
+        Raises :class:`ProviderError` when the header row lacks the
+        columns needed (a symbol and a close), which is what a block page
+        or other non-CSV body served with HTTP 200 looks like. A valid
+        header with no rows is an empty table.
         """
         out: dict[str, dict[str, float | int]] = {}
-        reader = csv.DictReader(io.StringIO(body))
+        reader = csv.DictReader(io.StringIO(body.lstrip("\ufeff")))
+        header = {(name or "").strip().upper() for name in (reader.fieldnames or [])}
+        if "SYMBOL" not in header or not header & {"CLOSE_PRICE", "CLOSE"}:
+            raise ProviderError(
+                f"NSE bhavcopy returned an unexpected body: {body[:80]!r}",
+            )
         for raw in reader:
             row = {k.strip(): (v.strip() if isinstance(v, str) else v) for k, v in raw.items()}
             series = (row.get("SERIES") or "").upper()

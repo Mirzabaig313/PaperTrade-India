@@ -17,7 +17,7 @@ import logging
 import urllib.parse
 import urllib.request
 from datetime import date, datetime
-from urllib.error import URLError
+from http.client import HTTPException
 
 from .base import (
     OHLCV,
@@ -73,12 +73,16 @@ class StooqProvider(MarketDataProvider):
         try:
             with urllib.request.urlopen(url, timeout=self._timeout) as resp:  # noqa: S310 — fixed host
                 body = resp.read().decode("utf-8", errors="replace")
-        except (URLError, TimeoutError) as e:
+        except (OSError, HTTPException) as e:  # URLError, timeouts, resets, truncated reads
             raise ProviderError(f"stooq fetch failed: {e}") from e
         except Exception as e:  # noqa: BLE001 — defensive
             raise ProviderError(f"stooq fetch failed: {e}") from e
 
         reader = csv.DictReader(io.StringIO(body))
+        # Stooq always sends a header row with this endpoint; a body without
+        # one (an HTML error page, a plain-text hit-limit notice) is a failed
+        # call, not an unknown symbol.
+        _require_columns(reader, ("Close",), body)
         rows = list(reader)
         if not rows:
             return None
@@ -130,10 +134,13 @@ class StooqProvider(MarketDataProvider):
         try:
             with urllib.request.urlopen(url, timeout=self._timeout) as resp:  # noqa: S310
                 body = resp.read().decode("utf-8", errors="replace")
-        except (URLError, TimeoutError) as e:
+        except (OSError, HTTPException) as e:  # URLError, timeouts, resets, truncated reads
             raise ProviderError(f"stooq history fetch failed: {e}") from e
 
+        if body.strip().lower() == "no data":
+            return []  # stooq's answer for an unknown symbol or empty range
         reader = csv.DictReader(io.StringIO(body))
+        _require_columns(reader, ("Date", "Close"), body)
         out: list[OHLCV] = []
         for row in reader:
             try:
@@ -150,6 +157,13 @@ class StooqProvider(MarketDataProvider):
             except (KeyError, ValueError):
                 continue
         return out
+
+
+def _require_columns(reader: csv.DictReader, needed: tuple[str, ...], body: str) -> None:
+    """Raise :class:`ProviderError` unless the CSV header has ``needed``."""
+    header = {(name or "").strip().lower() for name in (reader.fieldnames or [])}
+    if not all(col.lower() in header for col in needed):
+        raise ProviderError(f"stooq returned an unexpected body: {body[:80]!r}")
 
 
 def _maybe_float(s: str | None) -> float | None:

@@ -14,6 +14,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from ..infrastructure import ledger as _ledger
+from ..infrastructure.symbols import normalize_symbol
 from . import store as _store
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -31,9 +32,13 @@ def apply(
 ) -> str:
     """Apply a cash dividend to the broker's holding.
 
+    ``symbol`` is normalized (stripped, upper-cased) before use, so
+    it matches the position orders created.
+
     Returns the action id. Calling twice on the same dividend
     double-credits — wrap in your own dedup if needed.
     """
+    symbol = normalize_symbol(symbol)
     if amount_per_share <= 0:
         raise ValueError("amount_per_share must be positive")
     ex_date = ex_date or ctx.clock.now().date().isoformat()

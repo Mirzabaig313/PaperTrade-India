@@ -22,13 +22,16 @@ import logging
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 
 from .base import (
+    OHLCV,
     MarketDataProvider,
     MarketQuote,
     ProviderCapability,
+    ProviderError,
     ProviderInfo,
+    is_valid_price,
 )
 
 logger = logging.getLogger(__name__)
@@ -160,7 +163,7 @@ class CompositeProvider(MarketDataProvider):
     @property
     def info(self) -> ProviderInfo:
         # Union of capabilities — composite can deliver anything any of
-        # its members can.
+        # its members can (history included: ``get_history`` delegates).
         caps = ProviderCapability.NONE
         for p in self._providers:
             caps |= p.capabilities
@@ -178,65 +181,133 @@ class CompositeProvider(MarketDataProvider):
         return list(self._providers)
 
     def get_quote(self, symbol: str) -> MarketQuote | None:
+        """Quote from the children, per the aggregation strategy.
+
+        A child that raises or answers nothing is skipped. If every child
+        raised, the last error is re-raised as :class:`ProviderError` so a
+        total outage isn't reported as "unknown symbol" (which a circuit
+        breaker wrapping this composite would count as healthy).
+        """
         if not self._providers:
             return None
 
         # First-wins fast path: short-circuit on the first hit.
         if self._aggregation is first_wins and not self._parallel:
+            errors: list[ProviderError] = []
             for p in self._providers:
-                try:
-                    q = p.get_quote(symbol)
-                except Exception as e:  # noqa: BLE001 — defensive
-                    logger.warning("provider %s raised: %s", p.name, e)
-                    continue
+                q, err = self._try_call(p, symbol)
                 if q is not None:
                     return q
+                if err is not None:
+                    errors.append(err)
+            _raise_if_all_failed(errors, len(self._providers))
             return None
 
         # Fan-out path: parallel.
         if self._parallel:
-            quotes = self._fanout_parallel(symbol)
+            results = self._fanout_parallel(symbol)
         else:
-            quotes = self._fanout_serial(symbol)
+            results = [self._try_call(p, symbol) for p in self._providers]
+        quotes = [q for q, _ in results if q is not None]
+        if not quotes:
+            _raise_if_all_failed(
+                [e for _, e in results if e is not None], len(self._providers),
+            )
         return self._aggregation(quotes)
+
+    def get_history(
+        self,
+        symbol: str,
+        start: date,
+        end: date,
+        interval: str = "1d",
+    ) -> list[OHLCV]:
+        """Delegate to the first child with history that returns bars.
+
+        Children are tried in order; only those advertising
+        ``OHLCV_DAILY`` (for day-or-longer intervals) or
+        ``OHLCV_INTRADAY`` (otherwise) are asked. A child that raises or
+        returns nothing is skipped. If every asked child raised, the last
+        :class:`ProviderError` is re-raised so an outage isn't reported
+        as "no bars".
+        """
+        cap = (
+            ProviderCapability.OHLCV_DAILY
+            if interval.endswith(("d", "wk", "mo"))
+            else ProviderCapability.OHLCV_INTRADAY
+        )
+        last_error: ProviderError | None = None
+        asked = failed = 0
+        for p in self._providers:
+            if not p.supports(cap):
+                continue
+            asked += 1
+            try:
+                bars = p.get_history(symbol, start, end, interval)
+            except Exception as e:  # noqa: BLE001 — defensive
+                logger.warning("provider %s history raised: %s", p.name, e)
+                failed += 1
+                last_error = e if isinstance(e, ProviderError) else ProviderError(str(e))
+                continue
+            if bars:
+                return bars
+        if asked and failed == asked and last_error is not None:
+            raise last_error
+        return []
 
     # ── Internals ─────────────────────────────────────────────────────
 
-    def _fanout_serial(self, symbol: str) -> list[MarketQuote]:
-        out: list[MarketQuote] = []
-        for p in self._providers:
-            q = self._safe_call(p, symbol)
-            if q is not None:
-                out.append(q)
-        return out
-
-    def _fanout_parallel(self, symbol: str) -> list[MarketQuote]:
-        out: list[MarketQuote] = []
+    def _fanout_parallel(
+        self, symbol: str,
+    ) -> list[tuple[MarketQuote | None, ProviderError | None]]:
+        out: list[tuple[MarketQuote | None, ProviderError | None]] = []
         with ThreadPoolExecutor(max_workers=len(self._providers)) as pool:
             futures = {
-                pool.submit(self._safe_call, p, symbol): p
+                pool.submit(self._try_call, p, symbol): p
                 for p in self._providers
             }
             for fut in as_completed(futures):
                 try:
-                    q = fut.result(timeout=15)
-                except Exception as e:  # noqa: BLE001 — defensive
+                    out.append(fut.result(timeout=15))
+                except Exception as e:  # noqa: BLE001 — defensive; counted as that child's failure
                     logger.warning(
                         "provider %s raised: %s",
                         futures[fut].name, e,
                     )
-                    continue
-                if q is not None:
-                    out.append(q)
+                    out.append((None, _as_provider_error(e)))
         return out
 
     @staticmethod
     def _safe_call(p: MarketDataProvider, symbol: str) -> MarketQuote | None:
+        return CompositeProvider._try_call(p, symbol)[0]
+
+    @staticmethod
+    def _try_call(
+        p: MarketDataProvider, symbol: str,
+    ) -> tuple[MarketQuote | None, ProviderError | None]:
+        """``(quote, None)`` on an answer, ``(None, error)`` if the child raised."""
         try:
-            return p.get_quote(symbol)
-        except Exception as e:  # noqa: BLE001 — defensive
+            q = p.get_quote(symbol)
+        except Exception as e:  # noqa: BLE001 — defensive; the error is returned, not dropped
             logger.warning("provider %s raised: %s", p.name, e)
-            return None
+            return None, _as_provider_error(e)
+        if q is not None and not is_valid_price(q.last):
+            logger.warning(
+                "provider %s returned invalid price %r for %s; skipping",
+                p.name, q.last, symbol,
+            )
+            return None, None
+        return q, None
+
+
+def _as_provider_error(e: Exception) -> ProviderError:
+    return e if isinstance(e, ProviderError) else ProviderError(str(e))
+
+
+def _raise_if_all_failed(errors: list[ProviderError], asked: int) -> None:
+    """Re-raise the last error when every one of ``asked`` children raised."""
+    if asked and len(errors) == asked:
+        raise errors[-1]
 
 
 # Convenience: tag now to avoid clock skew across composed quotes.

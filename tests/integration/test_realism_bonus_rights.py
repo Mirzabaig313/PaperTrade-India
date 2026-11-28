@@ -157,3 +157,35 @@ def test_bonus_and_rights_recorded_with_distinct_action_types(broker) -> None:
         ]
     assert "bonus" in types
     assert "rights" in types
+
+
+def test_bonus_rescales_unsettled_delivery_buys(tmp_path, price_feed) -> None:
+    """Buy 10 for delivery today, 1:2 bonus: all 15 shares are still
+    undelivered, and the pending T+1 row says so."""
+    from datetime import datetime
+
+    from papertrade_india import (
+        IndiaPaperBroker,
+        InsufficientSharesError,
+        SettlementConfig,
+        SettlementMode,
+    )
+    from papertrade_india.infrastructure.clock import ReplayClock
+
+    clock = ReplayClock(datetime(2026, 5, 25, 10, 0))
+    broker = IndiaPaperBroker(
+        initial_capital=1_000_000, db_path=tmp_path / "bonus_t1.db",
+        price_feed=price_feed, enforce_market_hours=False, clock=clock,
+        settlement_config=SettlementConfig(mode=SettlementMode.T_PLUS_1),
+    )
+    broker.buy("RELIANCE", 10)
+    broker.apply_bonus("RELIANCE", ratio_num=1, ratio_den=2)
+    assert broker.get_position("RELIANCE").qty == pytest.approx(15)
+    with broker.persistence.read() as conn:
+        unsettled = broker.settlement.unsettled_buy_qty(
+            conn, account_id=broker.account_id, symbol="RELIANCE",
+            as_of=clock.now().date(),
+        )
+    assert unsettled == pytest.approx(15)
+    with pytest.raises(InsufficientSharesError):
+        broker.sell("RELIANCE", 1)
