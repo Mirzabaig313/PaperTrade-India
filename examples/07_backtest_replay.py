@@ -45,7 +45,14 @@ def main() -> None:
     clock = ReplayClock(start_at)
 
     stub = StubProvider()
-    feed = PriceFeed(providers=[stub], short_cache_ttl_seconds=0)
+    # The feed's caches age on the replay clock, so each simulated day
+    # fetches a fresh close with the default short cache left on, and a
+    # quote stamped after the replay's "now" is never served.
+    feed = PriceFeed(
+        providers=[stub],
+        time_source=lambda: clock.now().timestamp(),
+        reject_future_quotes=True,
+    )
 
     broker = IndiaPaperBroker(
         initial_capital=500_000,

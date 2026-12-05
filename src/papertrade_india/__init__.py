@@ -37,6 +37,7 @@ from .domain.exceptions import (
     IntradayCutoffError,
     InvalidOrderError,
     KillSwitchActive,
+    LotSizeUnknown,
     LotSizeViolation,
     MarginNotSupported,
     MarketClosedError,
@@ -90,6 +91,8 @@ from .execution.simulation import (
 )
 from .execution.slippage import SlippageConfig, apply_slippage
 from .infrastructure.clock import Clock, ReplayClock, WallClock
+from .infrastructure.env import autoload as _autoload_env
+from .infrastructure.env import load_env
 from .infrastructure.events import Event
 from .infrastructure.holidays import UpstoxHolidayProvider
 from .infrastructure.ledger import CashMovement
@@ -112,6 +115,7 @@ from .price_feed import (
 from .providers import (
     OHLCV,
     CircuitBreakerProvider,
+    CircuitOpenError,
     CompositeProvider,
     DhanProvider,
     KiteProvider,
@@ -169,6 +173,7 @@ __all__ = [
     "MarketDataProvider",
     "MarketQuote",
     "OHLCV",
+    "CircuitOpenError",
     "ProviderCapability",
     "ProviderError",
     "ProviderInfo",
@@ -251,6 +256,13 @@ __all__ = [
     "InsufficientLiquidityError",
     "IntradayCutoffError",
     "OrderRejectedAtFill",
+    # Configuration
+    "load_env",
+    "LotSizeUnknown",
 ]
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
+
+# Pick up this package's own keys from ./.env so a key file works with
+# no code. Variables already set win; PAPERTRADE_INDIA_NO_DOTENV=1 skips it.
+_autoload_env()

@@ -47,6 +47,8 @@ from ..infrastructure.market_hours import IST, NSE_OPEN
 from ..infrastructure.symbols import normalize_symbol
 
 if TYPE_CHECKING:  # pragma: no cover
+    from collections.abc import Iterable
+
     from .._context import BrokerContext
 
 logger = logging.getLogger(__name__)
@@ -527,7 +529,82 @@ def _intraday_lots(
 ) -> dict[str, list[list]]:
     """Open intraday lots per symbol, oldest first, as ``[session, qty]``.
 
-    Replays ``trades`` and this account's splits and bonuses
+    :func:`_replay_intraday_lots`, memoised in memory on the broker
+    context (``ctx.intraday_lots_memo``, so per broker object: another
+    broker on the same database keeps its own memo and never trusts
+    this one). The watcher reads the account-wide lots on every tick,
+    and nearly always nothing they depend on has changed since.
+
+    Key (:func:`_intraday_lots_key`, read on ``conn`` before the
+    replay): database path, account id, ``symbol`` filter, settlement
+    mode, the account's highest ``trades`` rowid, and its highest
+    ``events`` rowid among ``corporate_action`` and ``account_reset``.
+    Within one reset epoch the account's trades are only ever added,
+    each with a higher rowid; a split or bonus applied to the account,
+    and a reset (which deletes the trades, whose rowids may then be
+    reused), each add an event. So an unchanged key means an unchanged
+    replay. The lots carry the session of their own trade, not the
+    current one, so the key needs no session date: the carried-over
+    filter is applied by the callers after this.
+
+    Inside a write transaction (``conn.in_transaction``) the memo is
+    bypassed both ways: the replay runs on ``conn`` and sees what the
+    transaction already wrote, and nothing is stored, since a rolled
+    back trade frees its rowid for a different trade. ``reset()``
+    needs no hook: its ``account_reset`` event moves the key.
+
+    Returns a copy; changing it never changes the memo.
+    """
+    if conn.in_transaction:
+        return _replay_intraday_lots(ctx, conn, symbol)
+    key = _intraday_lots_key(ctx, conn, symbol)
+    hit = ctx.intraday_lots_memo.get(symbol)
+    if hit is not None and hit[0] == key:
+        return _copy_lots(hit[1])
+    lots = _replay_intraday_lots(ctx, conn, symbol)
+    # One assignment: the watcher thread shares this context.
+    ctx.intraday_lots_memo[symbol] = (key, _copy_lots(lots))
+    return lots
+
+
+def _intraday_lots_key(
+    ctx: BrokerContext,
+    conn: sqlite3.Connection,
+    symbol: str | None,
+) -> tuple:
+    """The memo key of :func:`_intraday_lots`, read on ``conn``.
+
+    Both reads are index searches: trades through the covering
+    ``(account_id, executed_at)`` index; events through the
+    ``(event_type, recorded_at)`` index (the unary ``+`` keeps the
+    planner off the account index, which would visit every event of
+    the account instead of only the corporate-action and reset ones).
+    """
+    row = conn.execute(
+        "SELECT (SELECT MAX(rowid) FROM trades WHERE account_id = ?), "
+        "(SELECT MAX(rowid) FROM events WHERE +account_id = ? "
+        "AND event_type IN ('corporate_action', 'account_reset'))",
+        (ctx.account_id, ctx.account_id),
+    ).fetchone()
+    return (ctx.persistence.db_path, ctx.account_id, symbol,
+            ctx.settlement.mode, row[0], row[1])
+
+
+def _copy_lots(lots: dict[str, list[list]]) -> dict[str, list[list]]:
+    """A copy of ``lots`` sharing no mutable list with it."""
+    return {sym: [list(lot) for lot in sym_lots]
+            for sym, sym_lots in lots.items()}
+
+
+def _replay_intraday_lots(
+    ctx: BrokerContext,
+    conn: sqlite3.Connection,
+    symbol: str | None = None,
+) -> dict[str, list[list]]:
+    """Open intraday lots per symbol, oldest first, as ``[session, qty]``.
+
+    The uncached replay behind :func:`_intraday_lots`. Replays
+    ``trades`` and this account's splits and bonuses
     (:func:`_share_ratio_actions`) together in time order. An INTRADAY
     buy opens a lot tagged with the trading session it executed in
     (:meth:`NSECalendar.session_date_for`); a sale that counts closes
@@ -553,22 +630,29 @@ def _intraday_lots(
 
     Ordering: trades by ``executed_at`` (then rowid). A split or bonus
     that recorded the account's last trade rowid when it was applied
-    (``trade_mark``, see :func:`_share_ratio_actions`) is replayed right
-    after the trades at or below that mark, just before the first trade
-    above it, and rescales only lots opened by trades at or below it:
-    commit order decides, so a split and a trade stamped with one
-    identical instant (a frozen or rewound replay clock) are still
-    replayed in the order they happened. An older action without a mark
-    is placed by when it was applied, after every trade with the same
-    timestamp, and rescales every open lot of its symbol.
+    (``trade_mark``, see :func:`_share_ratio_actions`) is decided by
+    commit order, never by where timestamps put it: every trade of its
+    symbol at or below the mark (committed before the action) has its
+    quantity, buy or sell, multiplied by the action's factor exactly
+    once, and no trade above the mark is touched. So every quantity in
+    the replay is in post-action shares, and a lot opened before the
+    action is scaled once wherever its timestamp places it: a split and
+    a trade stamped with one identical instant (a frozen replay clock),
+    or a later trade stamped earlier (a replay clock rewound without a
+    reset), still count as they happened. Sales keep closing open lots
+    oldest first by timestamp. An older action without a mark is placed
+    by when it was applied, after every trade with the same timestamp,
+    and rescales every open lot of its symbol.
     """
     t_plus_1 = ctx.settlement.mode == SettlementMode.T_PLUS_1
     intraday_value = ProductType.INTRADAY.value
     buy_value = OrderSide.BUY.value
     # No INTRADAY buy order on the account, no lot: answered from
-    # ``orders`` alone, without joining the trade history. (Not for one
-    # symbol: ``orders`` has no symbol index, and the symbol-filtered
-    # trade query below is the cheaper read.)
+    # ``orders`` alone (through its ``(account_id, product_type)``
+    # index), without joining the trade history. (Not for one symbol:
+    # ``orders`` has no symbol index, and the symbol-filtered trade
+    # query below, on ``trades(account_id, symbol, executed_at)``, is the
+    # cheaper read.)
     if symbol is None and conn.execute(
         "SELECT 1 FROM orders WHERE account_id = ? AND product_type = ? "
         "AND side = ? LIMIT 1",
@@ -602,32 +686,36 @@ def _intraday_lots(
                for r in rows):
         return {}
 
+    actions = _share_ratio_actions(ctx, conn, symbol)
+    marked: dict[str, list[tuple[int, float]]] = {}
+    for _applied_at, _rid, sym, factor, mark in actions:
+        if mark is not None:
+            marked.setdefault(sym, []).append((mark, factor))
     schedule = _schedule_ratio_actions(
-        rows, _share_ratio_actions(ctx, conn, symbol),
+        rows, [a for a in actions if a[4] is None],
     )
 
-    # A lot is [executed_at, qty, trade rowid]; the session is worked
-    # out at the end, only for lots still open.
+    # A lot is [executed_at, qty]; the session is worked out at the
+    # end, only for lots still open.
     lots: dict[str, list[list]] = {}
     for i, r in enumerate(rows):
         for action in schedule.get(i, ()):
             _rescale_lots(lots, *action)
         sym = r["symbol"]
         intraday = r["product_type"] == intraday_value
+        qty = float(r["qty"]) * _committed_factor(marked.get(sym), r["rid"])
         if r["side"] == buy_value:
             if intraday:
-                lots.setdefault(sym, []).append(
-                    [r["executed_at"], float(r["qty"]), r["rid"]],
-                )
+                lots.setdefault(sym, []).append([r["executed_at"], qty])
         elif intraday or not t_plus_1:
-            _close_oldest(lots.get(sym, []), float(r["qty"]))
+            _close_oldest(lots.get(sym, []), qty)
     for action in schedule.get(len(rows), ()):
         _rescale_lots(lots, *action)
 
     sessions: dict[str, date] = {}
     out: dict[str, list[list]] = {}
     for sym, sym_lots in lots.items():
-        for executed_at, qty, _rid in sym_lots:
+        for executed_at, qty in sym_lots:
             session = sessions.get(executed_at)
             if session is None:
                 session = ctx.calendar.session_date_for(
@@ -638,30 +726,41 @@ def _intraday_lots(
     return out
 
 
+def _committed_factor(
+    marked: list[tuple[int, float]] | None,
+    rowid: int,
+) -> float:
+    """Product of the factors of the marked splits and bonuses committed
+    after trade ``rowid`` (``marked``: one symbol's ``(trade_mark,
+    factor)`` pairs; a mark at or above the rowid means the trade came
+    first and the action rescaled it)."""
+    factor = 1.0
+    for mark, f in marked or ():
+        if rowid <= mark:
+            factor *= f
+    return factor
+
+
 def _schedule_ratio_actions(
     rows: list[sqlite3.Row],
     actions: list[tuple[str, int, str, float, int | None]],
-) -> dict[int, list[tuple[str, float, int | None]]]:
-    """Where each split or bonus goes in the replay of ``rows``.
+) -> dict[int, list[tuple[str, float]]]:
+    """Where each split or bonus WITHOUT a trade mark goes in the replay
+    of ``rows``.
 
     Maps a row index to the actions replayed just before that row
-    (``len(rows)``: after the last one), each as
-    ``(symbol, factor, trade_mark)``, in the order they were written.
-    See :func:`_intraday_lots` for the placement rule.
+    (``len(rows)``: after the last one), each as ``(symbol, factor)``,
+    in the order they were written: after every trade whose timestamp is
+    at or before the action's. Marked actions are not scheduled; they
+    are applied to the trades they rescaled (:func:`_committed_factor`).
     """
     if not actions:
         return {}
     times = [r["executed_at"] for r in rows]
-    highest: list[int] = []  # highest rowid among rows[:i + 1]
-    for r in rows:
-        highest.append(max(r["rid"], highest[-1]) if highest else r["rid"])
-    schedule: dict[int, list[tuple[str, float, int | None]]] = {}
-    for applied_at, _rid, sym, factor, mark in actions:
-        if mark is None:
-            index = bisect.bisect_right(times, applied_at)
-        else:
-            index = bisect.bisect_right(highest, mark)
-        schedule.setdefault(index, []).append((sym, factor, mark))
+    schedule: dict[int, list[tuple[str, float]]] = {}
+    for applied_at, _rid, sym, factor, _mark in actions:
+        index = bisect.bisect_right(times, applied_at)
+        schedule.setdefault(index, []).append((sym, factor))
     return schedule
 
 
@@ -669,13 +768,10 @@ def _rescale_lots(
     lots: dict[str, list[list]],
     symbol: str,
     factor: float,
-    mark: int | None,
 ) -> None:
-    """Multiply ``symbol``'s open lots by ``factor``; with a trade mark,
-    only lots opened by trades at or below it."""
+    """Multiply every open lot of ``symbol`` by ``factor``."""
     for lot in lots.get(symbol, ()):
-        if mark is None or lot[2] <= mark:
-            lot[1] *= factor
+        lot[1] *= factor
 
 
 def _close_oldest(lots: list[list], qty: float) -> None:
@@ -1010,15 +1106,17 @@ def revalidate_fill(
     this price, so partial slices are judged on the order's total.
 
     Sells: per-product sellable inventory. An INTRADAY bracket exit leg
-    (``order`` has a parent) is also capped at the symbol's open intraday
-    balance (:func:`intraday_open_qty`), because it exists to close the
-    bracket's intraday shares: once those are gone (sold by the
-    square-off or by hand) it may not sell settled delivery shares that
-    :func:`sellable_qty` would otherwise let an INTRADAY sell take. A
-    plain INTRADAY sell keeps that freedom. The fill paths first shrink
-    such a leg's slice to the open balance
-    (:func:`bracket_exit_fill_qty`), so this refuses it only when no
-    intraday shares are open at all.
+    (``order`` has a parent) is also capped at what its own bracket
+    still holds, never more than the symbol's open intraday balance
+    (:func:`bracket_leg_open_qty`), because it exists to close its own
+    bracket's intraday shares: it may not sell another bracket's or
+    another intraday order's shares, and once its bracket's shares are
+    gone (sold by the square-off or by hand) it may not sell settled
+    delivery shares that :func:`sellable_qty` would otherwise let an
+    INTRADAY sell take. A plain INTRADAY sell keeps that freedom. The
+    fill paths first shrink such a leg's slice to that cap
+    (:func:`bracket_exit_fill_qty`), so this refuses it only when the
+    cap is zero.
     """
     if side == OrderSide.BUY:
         order_notional = None
@@ -1047,7 +1145,40 @@ def revalidate_fill(
             and order.parent_order_id is not None
             and product_type == ProductType.INTRADAY
         ):
-            _require_open_intraday(ctx, conn, symbol, qty)
+            _require_open_intraday(ctx, conn, order, qty)
+
+
+def bracket_leg_open_qty(
+    ctx: BrokerContext,
+    conn: sqlite3.Connection,
+    order: Order,
+) -> float:
+    """What an INTRADAY bracket exit leg may still sell, in total.
+
+    Its own bracket's remaining shares: the parent's filled quantity
+    minus what the bracket's exit legs (this leg and its sibling) have
+    already sold, capped at the symbol's open intraday balance
+    (:func:`intraday_open_qty`), which already reflects any intraday
+    shares of the symbol sold by hand or by the square-off. Two intraday
+    brackets on one symbol, or a bracket and a separate intraday buy,
+    share that balance; this keeps one bracket's leg off the other's
+    shares. If the parent row cannot be read, only the symbol's balance
+    applies. Read inside the fill's write transaction.
+    """
+    open_qty = intraday_open_qty(ctx, conn, order.symbol)
+    parent = conn.execute(
+        "SELECT filled_qty FROM orders WHERE id = ? AND account_id = ?",
+        (order.parent_order_id, ctx.account_id),
+    ).fetchone()
+    if parent is None:
+        return open_qty
+    sold = conn.execute(
+        "SELECT COALESCE(SUM(filled_qty), 0) AS sold FROM orders "
+        "WHERE account_id = ? AND parent_order_id = ?",
+        (ctx.account_id, order.parent_order_id),
+    ).fetchone()["sold"]
+    own = max(0.0, float(parent["filled_qty"] or 0.0) - float(sold))
+    return min(own, open_qty)
 
 
 def bracket_exit_fill_qty(
@@ -1059,15 +1190,26 @@ def bracket_exit_fill_qty(
     """How much of ``qty`` an INTRADAY bracket exit leg may fill now.
 
     A bracket exit leg (an INTRADAY sell with a parent) exists to close
-    the bracket's intraday shares. When some of them were already sold
-    (by hand, say), the leg's quantity is larger than what is still
-    open, and it fills the open intraday balance
-    (:func:`intraday_open_qty`) instead of being refused: the remaining
-    shares stay protected. Returns ``qty`` unchanged for any other order,
-    when ``qty`` fits, or when nothing is open at all (the fill is then
-    refused by :func:`revalidate_fill`, since the leg may never sell
-    delivery shares). Call inside the fill's write transaction with the
-    order row read there.
+    its own bracket's intraday shares. When some of them were already
+    sold (by hand, say), or the symbol's open intraday shares are fewer
+    than the leg asks for, it fills what it may still sell
+    (:func:`bracket_leg_open_qty`: its bracket's remaining shares,
+    never more than the symbol's open intraday balance) instead of being
+    refused, so the remaining shares stay protected and another
+    bracket's shares are never taken. Returns ``qty`` unchanged for any
+    other order, when ``qty`` fits, or when that cap is zero (the fill
+    is then refused by :func:`revalidate_fill`, since the leg may never
+    sell delivery shares or another bracket's). Call inside the fill's
+    write transaction with the order row read there.
+
+    DELIVERY bracket legs are not capped here: they are held only by
+    :func:`sellable_qty` like any DELIVERY sell (settled shares not
+    needed elsewhere). Their quantity always equals what their own
+    bracket still holds, because legs wake only once the parent has
+    FILLED and a leg's partial fill shrinks its sibling, but delivery
+    shares are one fungible holding, so if the bracket's shares were
+    sold by hand a delivery leg can still sell other settled shares of
+    the symbol.
 
     A caller that gets back less than ``qty`` fills that amount as the
     order's final slice and rewrites the order's ``qty`` to its filled
@@ -1080,26 +1222,27 @@ def bracket_exit_fill_qty(
         or order.product_type != ProductType.INTRADAY
     ):
         return qty
-    open_qty = intraday_open_qty(ctx, conn, order.symbol)
-    if open_qty <= _QTY_EPSILON or qty <= open_qty + _QTY_EPSILON:
+    cap = bracket_leg_open_qty(ctx, conn, order)
+    if cap <= _QTY_EPSILON or qty <= cap + _QTY_EPSILON:
         return qty
-    return open_qty
+    return cap
 
 
 def _require_open_intraday(
     ctx: BrokerContext,
     conn: sqlite3.Connection,
-    symbol: str,
+    order: Order,
     qty: float,
 ) -> None:
-    """Refuse a bracket exit leg larger than the open intraday balance."""
-    open_qty = intraday_open_qty(ctx, conn, symbol)
-    if qty > open_qty + _QTY_EPSILON:
+    """Refuse a bracket exit leg larger than :func:`bracket_leg_open_qty`."""
+    cap = bracket_leg_open_qty(ctx, conn, order)
+    if qty > cap + _QTY_EPSILON:
         raise InsufficientSharesError(
-            f"Bracket exit leg wants to sell {qty:g} {symbol} but only "
-            f"{open_qty:g} intraday share(s) are still open; it may not "
-            f"sell delivery shares. The bracket position was already "
-            f"closed (square-off or a manual sell).",
+            f"Bracket exit leg wants to sell {qty:g} {order.symbol} but "
+            f"its bracket has only {cap:g} intraday share(s) still open; "
+            f"it may not sell delivery shares or another order's intraday "
+            f"shares. The bracket position was already closed (square-off "
+            f"or a manual sell).",
         )
 
 
@@ -1162,6 +1305,15 @@ def reject_at_fill(
 # ── Order lifecycle transitions ───────────────────────────────────────
 
 
+def _release_queues(ctx: BrokerContext, symbols: Iterable[str]) -> None:
+    """Drop the book-queue levels of ``symbols`` that no open limit
+    rests at any more; call after the commit that ended an order (see
+    :func:`orders.book_helpers.release_limit_queues`)."""
+    from .book_helpers import release_limit_queues  # noqa: PLC0415
+
+    release_limit_queues(ctx, symbols)
+
+
 def cancel(ctx: BrokerContext, order_id: str) -> bool:
     """Cancel a pending or partially-filled order. Race-safe.
 
@@ -1169,6 +1321,10 @@ def cancel(ctx: BrokerContext, order_id: str) -> bool:
     the children are cancelled in the same transaction. If the cancelled
     order *is* a child, we leave the sibling alone — only OCO-on-fill
     cancels siblings.
+
+    After the commit, the in-memory book queue of a level no open limit
+    rests at any more is dropped
+    (:func:`orders.book_helpers.release_limit_queues`).
     """
     with ctx.persistence.transaction() as conn:
         cur = conn.execute(
@@ -1184,7 +1340,12 @@ def cancel(ctx: BrokerContext, order_id: str) -> bool:
             ),
         )
         cancelled = cur.rowcount == 1
+        symbol = None
         if cancelled:
+            symbol = conn.execute(
+                "SELECT symbol FROM orders WHERE id = ? AND account_id = ?",
+                (order_id, ctx.account_id),
+            ).fetchone()["symbol"]
             child_cur = conn.execute(
                 "UPDATE orders SET status = ?, cancelled_at = ?, "
                 "rejection_reason = 'parent cancelled' "
@@ -1208,6 +1369,7 @@ def cancel(ctx: BrokerContext, order_id: str) -> bool:
             )
     if cancelled:
         ctx.drain_pending_events()
+        _release_queues(ctx, (symbol,))
         logger.info("CANCEL order %s", order_id)
     return cancelled
 
@@ -1316,13 +1478,16 @@ def expire_day_orders(ctx: BrokerContext) -> int:
       still-open bracket children are cancelled (``parent expired``),
       or they would wait forever for a parent that will never fill.
 
-    GTT/GTC orders are never touched.
+    GTT/GTC orders are never touched. After the commit, the book-queue
+    levels the ended orders rested at are dropped when no open limit
+    rests there any more (:func:`orders.book_helpers.release_limit_queues`).
     """
     now_dt = ctx.clock.now()
     now = ctx.now_iso()
     open_statuses = (OrderStatus.PENDING.value,
                      OrderStatus.PARTIALLY_FILLED.value)
     ended = 0
+    ended_symbols: set[str] = set()
     with ctx.persistence.transaction() as conn:
         rows = conn.execute(
             "SELECT * FROM orders WHERE account_id = ? AND status IN (?, ?) "
@@ -1344,7 +1509,9 @@ def expire_day_orders(ctx: BrokerContext) -> int:
                 continue
             if _end_day_order(ctx, conn, order, now):
                 ended += 1
+                ended_symbols.add(order.symbol)
     ctx.drain_pending_events()
+    _release_queues(ctx, ended_symbols)
     if ended:
         logger.info("EXPIRE %d DAY/AMO order(s) on account %s",
                     ended, ctx.account_id)
@@ -1617,6 +1784,7 @@ __all__ = [
     "cancel_intraday_bracket_legs",
     "sellable_qty",
     "risk_context",
+    "bracket_leg_open_qty",
     "bracket_exit_fill_qty",
     "FILL_REVALIDATION_ERRORS",
     "revalidate_fill",

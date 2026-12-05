@@ -695,6 +695,106 @@ class TestWatcherRetryableRefusals:
         assert filled.filled_avg_price == pytest.approx(118.0)
 
 
+class TestRememberedPreviousClose:
+    """A quote without a previous close falls back to the last previous
+    close this broker saw for the symbol in the same trading session."""
+
+    @staticmethod
+    def _broker(tmp_path, provider, clock, name="memo.db"):
+        broker = IndiaPaperBroker(
+            initial_capital=1_000_000,
+            db_path=tmp_path / name,
+            price_feed=PriceFeed(providers=[provider],
+                                 short_cache_ttl_seconds=0),
+            enforce_market_hours=False,
+            clock=clock,
+            enforce_fresh_prices=False,
+            order_book_config=OrderBookConfig(enabled=True),
+            settlement_config=SettlementConfig(mode=SettlementMode.T_PLUS_0),
+            slippage_config=SlippageConfig(bps=0.0),
+            partial_fill_config=PartialFillConfig(enabled=False),
+            rejection_config=RejectionConfig(rate=0.0),
+            latency_config=LatencyConfig(submit_ms_mean=0.0),
+        )
+        _seed_symbol(broker, "X", tick_size=0.05, daily_band_pct=0.20)
+        _seed_symbol(broker, "Y", tick_size=0.05, daily_band_pct=0.20)
+        return broker
+
+    def test_market_order_checked_against_remembered_close(
+        self, tmp_path,
+    ) -> None:
+        provider = _QuoteProvider()
+        clock = ReplayClock(datetime(2026, 5, 25, 10, 0, tzinfo=IST))
+        broker = self._broker(tmp_path, provider, clock)
+        broker.buy("X", 1)  # sees prev close 100: band [80, 120]
+
+        provider.prev_close = None
+        provider.last = 125.0
+        clock.set(datetime(2026, 5, 25, 11, 0, tzinfo=IST))
+        with pytest.raises(PriceBandViolation):
+            broker.buy("X", 1)
+        provider.last = 110.0
+        assert broker.buy("X", 1).filled_qty == 1
+
+    def test_limit_price_checked_against_remembered_close(
+        self, tmp_path,
+    ) -> None:
+        provider = _QuoteProvider()
+        clock = ReplayClock(datetime(2026, 5, 25, 10, 0, tzinfo=IST))
+        broker = self._broker(tmp_path, provider, clock)
+        broker.buy("X", 1)
+
+        provider.prev_close = None
+        with pytest.raises(PriceBandViolation):
+            broker.buy("X", 1, order_type=OrderType.LIMIT, limit_price=130.0)
+
+    def test_symbol_never_seen_with_a_close_still_skips_the_band(
+        self, tmp_path,
+    ) -> None:
+        """Only X's close was seen; Y has none, so Y's band is skipped
+        (as is any symbol on a broker that never saw one)."""
+        provider = _QuoteProvider()
+        clock = ReplayClock(datetime(2026, 5, 25, 10, 0, tzinfo=IST))
+        broker = self._broker(tmp_path, provider, clock)
+        broker.buy("X", 1)
+
+        provider.prev_close = None
+        provider.last = 125.0
+        assert broker.buy("Y", 1).filled_qty == 1
+        fresh = self._broker(tmp_path, provider, clock, name="memo2.db")
+        assert fresh.buy("X", 1).filled_qty == 1
+
+    def test_close_remembered_on_an_earlier_session_is_not_used(
+        self, tmp_path,
+    ) -> None:
+        """Monday's previous close says nothing about Tuesday's band."""
+        provider = _QuoteProvider()
+        clock = ReplayClock(datetime(2026, 5, 25, 10, 0, tzinfo=IST))
+        broker = self._broker(tmp_path, provider, clock)
+        broker.buy("X", 1)
+
+        provider.prev_close = None
+        provider.last = 125.0
+        clock.set(datetime(2026, 5, 26, 10, 0, tzinfo=IST))
+        assert broker.buy("X", 1).filled_qty == 1
+
+    def test_close_seen_after_the_close_is_not_used_next_session(
+        self, tmp_path,
+    ) -> None:
+        """After 15:30 the calendar's session is already the next trading
+        day, whose band rests on today's close. A previous close seen on
+        Monday evening is not remembered for Tuesday."""
+        provider = _QuoteProvider()
+        clock = ReplayClock(datetime(2026, 5, 25, 15, 45, tzinfo=IST))
+        broker = self._broker(tmp_path, provider, clock)
+        broker.buy("X", 1)
+
+        provider.prev_close = None
+        provider.last = 125.0
+        clock.set(datetime(2026, 5, 26, 10, 0, tzinfo=IST))
+        assert broker.buy("X", 1).filled_qty == 1
+
+
 class TestUnregisteredSymbols:
     def test_falls_back_to_default_tick(self, broker) -> None:
         # No symbol master entry at all. Default tick = 0.05; price 2940.07
@@ -704,3 +804,320 @@ class TestUnregisteredSymbols:
                 "UNKNOWNCO", 1,
                 order_type=OrderType.LIMIT, limit_price=2940.07,
             )
+
+
+# ── Official lot sizes from the exchange instrument master ───────────
+
+# Upstox exchange-file shapes: tick in paise, SME series / group.
+_SYNC_RECORDS = {
+    "NSE": [
+        {"segment": "NSE_EQ", "exchange": "NSE", "instrument_type": "SM",
+         "trading_symbol": "KCK", "name": "KCK INDUSTRIES LTD",
+         "isin": "INE0J1E01027", "instrument_key": "NSE_EQ|INE0J1E01027",
+         "lot_size": 2500, "tick_size": 5.0},
+    ],
+    "BSE": [
+        {"segment": "BSE_EQ", "exchange": "BSE", "instrument_type": "M",
+         "trading_symbol": "EKENNIS", "name": "Ekennis Software Service Limit",
+         "isin": "INE0KCM01010", "instrument_key": "BSE_EQ|INE0KCM01010",
+         "lot_size": 800, "tick_size": 1.0},
+    ],
+}
+_SYNC_SYMBOL = {"NSE": ("KCK", 2500), "BSE": ("EKENNIS", 800)}
+
+
+def _venue_broker(tmp_path, venue: str, stub, **kwargs) -> IndiaPaperBroker:
+    """A minimal-realism broker on ``venue`` priced by ``stub``."""
+    return IndiaPaperBroker(
+        initial_capital=10_000_000.0,
+        db_path=tmp_path / f"lot_{venue}.db",
+        account_id="lot",
+        exchange=Exchange(venue),
+        price_feed=PriceFeed(providers=[stub], exchange=venue,
+                             short_cache_ttl_seconds=0),
+        enforce_market_hours=False,
+        order_book_config=OrderBookConfig(enabled=False),
+        settlement_config=kwargs.pop(
+            "settlement_config", SettlementConfig(mode=SettlementMode.T_PLUS_0),
+        ),
+        latency_config=LatencyConfig(submit_ms_mean=0.0),
+        rejection_config=RejectionConfig(rate=0.0),
+        partial_fill_config=PartialFillConfig(enabled=False),
+        slippage_config=SlippageConfig(bps=0.0),
+        mark_to_bid=False,
+        enforce_fresh_prices=False,
+        **kwargs,
+    )
+
+
+def _sync(broker: IndiaPaperBroker, venue: str):
+    from papertrade_india.providers.upstox_instruments import (
+        UpstoxInstrumentMaster,
+        sync_symbols_from_upstox,
+    )
+
+    master = UpstoxInstrumentMaster(records=_SYNC_RECORDS[venue], exchange=venue)
+    return sync_symbols_from_upstox(broker, exchange=venue, instruments=master)
+
+
+@pytest.mark.parametrize("venue", ["NSE", "BSE"])
+class TestSyncedLotSizes:
+    def test_multiple_of_official_lot_accepted(self, tmp_path, stub_provider,
+                                               venue) -> None:
+        sym, lot = _SYNC_SYMBOL[venue]
+        stub_provider.set(sym, 50.0)
+        broker = _venue_broker(tmp_path, venue, stub_provider)
+        _sync(broker, venue)
+        order = broker.buy(sym, 2 * lot)
+        assert order.filled_qty == 2 * lot
+
+    def test_non_multiple_of_official_lot_refused(self, tmp_path, stub_provider,
+                                                  venue) -> None:
+        sym, lot = _SYNC_SYMBOL[venue]
+        stub_provider.set(sym, 50.0)
+        broker = _venue_broker(tmp_path, venue, stub_provider)
+        # Before the sync the symbol is unknown and any quantity passes:
+        # this is what the sync fixes.
+        assert broker.buy(sym, lot + 1).filled_qty == lot + 1
+        _sync(broker, venue)
+        with pytest.raises(LotSizeViolation, match=f"multiple of lot size {lot}"):
+            broker.buy(sym, lot + 1)
+
+
+_ORDER_SHAPES = {
+    "limit": {"order_type": OrderType.LIMIT, "limit_price": 2500.0},
+    "stop_market": {"order_type": OrderType.STOP_MARKET, "stop_price": 2600.0},
+    "stop_limit": {"order_type": OrderType.STOP_LIMIT, "stop_price": 2600.0,
+                   "limit_price": 2610.0},
+    "bracket_limit": {"order_type": OrderType.BRACKET, "limit_price": 2500.0,
+                      "stop_price": 2400.0, "target_price": 2700.0},
+    "bracket_market": {"order_type": OrderType.BRACKET,
+                       "stop_price": 2400.0, "target_price": 2700.0},
+    "amo": {"time_in_force": "AMO"},
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_ORDER_SHAPES))
+def test_lot_check_applies_to_every_order_type(broker, shape) -> None:
+    _seed_symbol(broker, lot_size=25)
+    with pytest.raises(LotSizeViolation, match="multiple"):
+        broker.buy("RELIANCE", 30, **_ORDER_SHAPES[shape])
+    assert broker.get_orders() == []
+
+
+class TestMissingLotSize:
+    def test_default_mode_accepts_unknown_symbol_with_lot_one(
+        self, broker, stub_provider,
+    ) -> None:
+        assert MicrostructureConfig().missing_lot_size == "use_default"
+        stub_provider.set("NOTLISTED", 100.0)
+        assert broker.buy("NOTLISTED", 7).filled_qty == 7
+
+    def test_strict_mode_refuses_unknown_symbol(self, tmp_path,
+                                                stub_provider) -> None:
+        from papertrade_india.domain.exceptions import LotSizeUnknown
+
+        stub_provider.set("NOTLISTED", 100.0)
+        broker = _venue_broker(
+            tmp_path, "NSE", stub_provider,
+            microstructure_config=MicrostructureConfig(missing_lot_size="reject"),
+        )
+        with pytest.raises(LotSizeUnknown) as exc:
+            broker.buy("notlisted", 1)
+        assert isinstance(exc.value, LotSizeViolation)
+        msg = str(exc.value)
+        assert "NOTLISTED" in msg
+        assert "unknown" in msg
+        assert "sync-symbols" in msg
+        assert broker.get_orders() == []
+
+    @pytest.mark.parametrize("shape", sorted(_ORDER_SHAPES))
+    def test_strict_mode_refuses_every_order_type(self, tmp_path, stub_provider,
+                                                  shape) -> None:
+        from papertrade_india.domain.exceptions import LotSizeUnknown
+
+        stub_provider.set("NOTLISTED", 2500.0)
+        broker = _venue_broker(
+            tmp_path, "NSE", stub_provider,
+            microstructure_config=MicrostructureConfig(missing_lot_size="reject"),
+        )
+        with pytest.raises(LotSizeUnknown):
+            broker.buy("NOTLISTED", 1, **_ORDER_SHAPES[shape])
+
+    @pytest.mark.parametrize("venue", ["NSE", "BSE"])
+    def test_strict_mode_accepts_symbol_after_sync(self, tmp_path, stub_provider,
+                                                   venue) -> None:
+        sym, lot = _SYNC_SYMBOL[venue]
+        stub_provider.set(sym, 50.0)
+        broker = _venue_broker(
+            tmp_path, venue, stub_provider,
+            microstructure_config=MicrostructureConfig(missing_lot_size="reject"),
+        )
+        _sync(broker, venue)
+        assert broker.buy(sym, lot).filled_qty == lot
+        with pytest.raises(LotSizeViolation, match="multiple"):
+            broker.buy(sym, 1)
+
+    def test_strict_mode_off_when_lot_enforcement_off(self, tmp_path,
+                                                      stub_provider) -> None:
+        stub_provider.set("NOTLISTED", 100.0)
+        broker = _venue_broker(
+            tmp_path, "NSE", stub_provider,
+            microstructure_config=MicrostructureConfig(
+                enforce_lot_size=False, missing_lot_size="reject",
+            ),
+        )
+        assert broker.buy("NOTLISTED", 3).filled_qty == 3
+
+    def test_unknown_policy_value_refused(self) -> None:
+        with pytest.raises(ValueError, match="missing_lot_size"):
+            MicrostructureConfig(missing_lot_size="sometimes")
+
+    def test_strict_mode_still_sells_a_holding_of_an_unknown_symbol(
+        self, tmp_path, stub_provider,
+    ) -> None:
+        from papertrade_india.domain.exceptions import LotSizeUnknown
+
+        stub_provider.set("NOTLISTED", 100.0)
+        lenient = _venue_broker(tmp_path, "NSE", stub_provider)
+        assert lenient.buy("NOTLISTED", 3).filled_qty == 3
+        # The same account reopened with the strict policy.
+        strict = _venue_broker(
+            tmp_path, "NSE", stub_provider,
+            microstructure_config=MicrostructureConfig(missing_lot_size="reject"),
+        )
+        assert strict.sell("NOTLISTED", 1).filled_qty == 1
+        assert strict.sell("NOTLISTED", 2).filled_qty == 2
+        assert strict.get_position("NOTLISTED") is None
+        # With nothing held, the unknown lot refuses a sell as before,
+        # and a buy is refused whatever is held.
+        with pytest.raises(LotSizeUnknown):
+            strict.sell("NOTLISTED", 1)
+        with pytest.raises(LotSizeUnknown):
+            strict.buy("NOTLISTED", 1)
+
+
+class TestOddLotExit:
+    """A holding that is no longer a lot multiple (the lot grew after a
+    symbol sync, or a lot-sized buy filled in part) can always be sold
+    in full; only a part of it that is not a lot multiple is refused."""
+
+    def _odd_holding(self, tmp_path, stub_provider, qty: int = 7):
+        sym, _ = _SYNC_SYMBOL["NSE"]
+        stub_provider.set(sym, 50.0)
+        broker = _venue_broker(tmp_path, "NSE", stub_provider)
+        assert broker.buy(sym, qty).filled_qty == qty   # lot 1 before the sync
+        _sync(broker, "NSE")                            # lot now 2500
+        return broker, sym
+
+    def test_whole_odd_holding_sells_after_the_lot_grows(
+        self, tmp_path, stub_provider,
+    ) -> None:
+        broker, sym = self._odd_holding(tmp_path, stub_provider)
+        order = broker.sell(sym, 7)
+        assert order.status == OrderStatus.FILLED
+        assert order.filled_qty == 7
+        assert broker.get_position(sym) is None
+
+    def test_part_of_an_odd_holding_is_refused_with_a_hint(
+        self, tmp_path, stub_provider,
+    ) -> None:
+        broker, sym = self._odd_holding(tmp_path, stub_provider)
+        with pytest.raises(LotSizeViolation, match="whole holding of 7") as exc:
+            broker.sell(sym, 5)
+        assert "multiple of lot size 2500" in str(exc.value)
+        assert broker.get_position(sym).qty == 7
+
+    def test_lot_multiple_out_of_an_odd_holding_then_the_rest(
+        self, tmp_path, stub_provider,
+    ) -> None:
+        broker, sym = self._odd_holding(tmp_path, stub_provider, qty=2507)
+        assert broker.sell(sym, 2500).filled_qty == 2500
+        assert broker.sell(sym, 7).filled_qty == 7
+        assert broker.get_position(sym) is None
+
+    def test_all_open_intraday_shares_sell_beside_a_delivery_holding(
+        self, tmp_path, stub_provider,
+    ) -> None:
+        from papertrade_india import ProductType
+
+        sym, _ = _SYNC_SYMBOL["NSE"]
+        stub_provider.set(sym, 50.0)
+        broker = _venue_broker(
+            tmp_path, "NSE", stub_provider,
+            settlement_config=SettlementConfig(mode=SettlementMode.T_PLUS_1),
+        )
+        broker.buy(sym, 7)                                      # delivery
+        broker.buy(sym, 3, product_type=ProductType.INTRADAY)
+        _sync(broker, "NSE")                                    # lot 2500
+
+        # 3 is neither the whole holding of 10 nor a lot multiple, but it
+        # is everything an intraday sell may take.
+        order = broker.sell(sym, 3, product_type=ProductType.INTRADAY)
+        assert order.filled_qty == 3
+        assert broker.get_position(sym).qty == 7
+
+    def test_part_of_the_intraday_shares_is_refused_with_their_count(
+        self, tmp_path, stub_provider,
+    ) -> None:
+        from papertrade_india import ProductType
+
+        sym, _ = _SYNC_SYMBOL["NSE"]
+        stub_provider.set(sym, 50.0)
+        broker = _venue_broker(
+            tmp_path, "NSE", stub_provider,
+            settlement_config=SettlementConfig(mode=SettlementMode.T_PLUS_1),
+        )
+        broker.buy(sym, 7)
+        broker.buy(sym, 3, product_type=ProductType.INTRADAY)
+        _sync(broker, "NSE")
+
+        with pytest.raises(LotSizeViolation, match="whole holding of 3"):
+            broker.sell(sym, 2, product_type=ProductType.INTRADAY)
+
+    def test_buys_keep_the_lot_rule(self, tmp_path, stub_provider) -> None:
+        broker, sym = self._odd_holding(tmp_path, stub_provider)
+        with pytest.raises(LotSizeViolation, match="multiple of lot size 2500"):
+            broker.buy(sym, 7)
+
+    def test_stop_sell_of_the_whole_odd_holding_is_accepted(
+        self, tmp_path, stub_provider,
+    ) -> None:
+        broker, sym = self._odd_holding(tmp_path, stub_provider)
+        stop = broker.sell(sym, 7, order_type=OrderType.STOP_MARKET,
+                           stop_price=40.0)
+        assert stop.status == OrderStatus.PENDING
+        with pytest.raises(LotSizeViolation, match="whole holding"):
+            broker.sell(sym, 5, order_type=OrderType.STOP_MARKET,
+                        stop_price=40.0)
+        stub_provider.set(sym, 40.0)
+        LimitOrderWatcher(broker, interval_seconds=999).tick()
+        assert broker.get_order(stop.id).status == OrderStatus.FILLED
+        assert broker.get_position(sym) is None
+
+    def test_bracket_exit_leg_closes_an_odd_holding(
+        self, broker, stub_provider,
+    ) -> None:
+        from papertrade_india import ProductType
+
+        stub_provider.set("RELIANCE", 2500.0)
+        parent = broker.buy("RELIANCE", 7, order_type=OrderType.BRACKET,
+                            stop_price=2400.0, target_price=2600.0,
+                            product_type=ProductType.INTRADAY)
+        assert parent.status == OrderStatus.FILLED
+        _seed_symbol(broker, lot_size=25)
+        # Exit legs are written with the bracket, never lot-checked again.
+        stub_provider.set("RELIANCE", 2600.0)
+        LimitOrderWatcher(broker, interval_seconds=999).tick()
+        assert broker.get_position("RELIANCE") is None
+
+    def test_square_off_closes_an_odd_intraday_holding(
+        self, broker, stub_provider,
+    ) -> None:
+        from papertrade_india import ProductType
+
+        stub_provider.set("RELIANCE", 2500.0)
+        broker.buy("RELIANCE", 7, product_type=ProductType.INTRADAY)
+        _seed_symbol(broker, lot_size=25)
+        assert broker.square_off_intraday() == 1
+        assert broker.get_position("RELIANCE") is None

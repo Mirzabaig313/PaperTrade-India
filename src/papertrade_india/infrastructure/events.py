@@ -31,6 +31,7 @@ Event types defined today
 - ``corporate_action``    — split or dividend applied
 - ``kill_switch_tripped`` — risk engine refused an order
 - ``account_reset``       — broker.reset() called
+- ``trade_history_rebuilt`` — trade rows rebuilt for orders that had lost theirs
 """
 
 from __future__ import annotations

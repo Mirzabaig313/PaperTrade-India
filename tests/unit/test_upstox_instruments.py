@@ -295,3 +295,135 @@ def test_resolver_outage_propagates_as_provider_error() -> None:
     p = UpstoxProvider(access_token="X", resolve=_boom)
     with pytest.raises(ProviderError, match="download failed"):
         p._instrument_key("RELIANCE")
+
+
+# ── Listing metadata (lot, tick, ISIN) and BSE ───────────────────────
+
+# Shapes copied from the real Upstox exchange files: ``tick_size`` is in
+# paise, ``instrument_type`` is the NSE series or the BSE group.
+_NSE_LISTINGS = [
+    {"segment": "NSE_EQ", "exchange": "NSE", "instrument_type": "EQ",
+     "trading_symbol": "RELIANCE", "name": "RELIANCE INDUSTRIES LTD",
+     "isin": "INE002A01018", "instrument_key": "NSE_EQ|INE002A01018",
+     "lot_size": 1, "tick_size": 10.0},
+    # SME series: trades in fixed lots.
+    {"segment": "NSE_EQ", "exchange": "NSE", "instrument_type": "SM",
+     "trading_symbol": "KCK", "name": "KCK INDUSTRIES LTD",
+     "isin": "INE0J1E01027", "instrument_key": "NSE_EQ|INE0J1E01027",
+     "lot_size": 2500, "tick_size": 5.0},
+    # A debt line sharing an equity's symbol must never be read as it.
+    {"segment": "NSE_EQ", "exchange": "NSE", "instrument_type": "D1",
+     "trading_symbol": "RELIANCE", "name": "RELIANCE NCD",
+     "isin": "INE002A08PJ0", "instrument_key": "NSE_EQ|INE002A08PJ0",
+     "lot_size": 7, "tick_size": 1.0},
+    {"segment": "NSE_FO", "exchange": "NSE", "instrument_type": "FUT",
+     "trading_symbol": "RELIANCE", "instrument_key": "NSE_FO|1",
+     "lot_size": 500, "tick_size": 10.0},
+]
+
+_BSE_LISTINGS = [
+    {"segment": "BSE_EQ", "exchange": "BSE", "instrument_type": "A",
+     "trading_symbol": "RELIANCE", "name": "RELIANCE INDUSTRIES LTD.",
+     "isin": "INE002A01018", "instrument_key": "BSE_EQ|INE002A01018",
+     "lot_size": 1, "tick_size": 5.0},
+    # BSE SME group.
+    {"segment": "BSE_EQ", "exchange": "BSE", "instrument_type": "M",
+     "trading_symbol": "EKENNIS", "name": "Ekennis Software Service Limit",
+     "isin": "INE0KCM01010", "instrument_key": "BSE_EQ|INE0KCM01010",
+     "lot_size": 800, "tick_size": 1.0},
+    # Government security: not a share.
+    {"segment": "BSE_EQ", "exchange": "BSE", "instrument_type": "G",
+     "trading_symbol": "742KL34", "name": "742KERSDL34",
+     "isin": "IN2020240001", "instrument_key": "BSE_EQ|IN2020240001",
+     "lot_size": 1, "tick_size": 1.0},
+]
+
+
+def test_nse_listings_carry_lot_tick_isin_in_rupees() -> None:
+    m = UpstoxInstrumentMaster(records=_NSE_LISTINGS)
+    by_sym = {r.symbol: r for r in m.listings()}
+    assert set(by_sym) == {"RELIANCE", "KCK"}  # debt and F&O rows skipped
+    kck = by_sym["KCK"]
+    assert kck.lot_size == 2500
+    assert kck.tick_size == pytest.approx(0.05)  # 5 paise
+    assert kck.isin == "INE0J1E01027"
+    assert kck.name == "KCK INDUSTRIES LTD"
+    assert by_sym["RELIANCE"].tick_size == pytest.approx(0.10)
+    assert by_sym["RELIANCE"].lot_size == 1
+
+
+def test_nse_resolve_index_still_holds_eq_series_only() -> None:
+    # Widening the price resolver to SME series is a separate decision;
+    # the listing metadata covers them without changing what is priced.
+    m = UpstoxInstrumentMaster(records=_NSE_LISTINGS)
+    assert m.symbols() == ["RELIANCE"]
+
+
+def test_bse_master_defaults_to_the_bse_file_and_cache() -> None:
+    from papertrade_india.providers import upstox_instruments as ui
+
+    m = UpstoxInstrumentMaster(exchange="BSE")
+    assert m._url.endswith("/BSE.json.gz")
+    assert m._cache_path.name == "upstox_bse_instruments.json.gz"
+    assert UpstoxInstrumentMaster()._url == ui._NSE_URL
+
+
+def test_bse_master_resolves_and_lists_bse_equities() -> None:
+    m = UpstoxInstrumentMaster(records=[*_NSE_LISTINGS, *_BSE_LISTINGS],
+                               exchange="BSE")
+    assert m.resolve("RELIANCE") == "BSE_EQ|INE002A01018"
+    assert m.resolve("RELIANCE", segment="BSE_EQ") == "BSE_EQ|INE002A01018"
+    assert m.resolve("RELIANCE", segment="NSE_EQ") is None
+    assert m.resolve("742KL34") is None
+    by_sym = {r.symbol: r for r in m.listings()}
+    assert set(by_sym) == {"RELIANCE", "EKENNIS"}
+    assert by_sym["EKENNIS"].lot_size == 800
+    assert by_sym["EKENNIS"].tick_size == pytest.approx(0.01)
+
+
+def test_bse_master_wires_into_a_bse_upstox_provider() -> None:
+    m = UpstoxInstrumentMaster(records=_BSE_LISTINGS, exchange="BSE")
+    p = UpstoxProvider(access_token="X", exchange="BSE", resolve=m.resolve)
+    assert p._instrument_key("RELIANCE") == "BSE_EQ|INE002A01018"
+
+
+def test_nse_master_ignores_bse_rows() -> None:
+    m = UpstoxInstrumentMaster(records=[*_NSE_LISTINGS, *_BSE_LISTINGS])
+    assert m.resolve("RELIANCE") == "NSE_EQ|INE002A01018"
+    assert "EKENNIS" not in {r.symbol for r in m.listings()}
+
+
+def test_bse_download_without_bse_equities_is_not_cached(
+    tmp_path, monkeypatch,
+) -> None:
+    cache = tmp_path / "bse.json.gz"
+    m = UpstoxInstrumentMaster(cache_path=cache, exchange="BSE", clock=_Clock())
+    monkeypatch.setattr(m, "_download", _Downloads(_gz(_NSE_LISTINGS)))
+    with pytest.raises(ProviderError):
+        m.listings()
+    assert not cache.exists()
+
+
+def test_listing_with_missing_or_bad_lot_and_tick_reports_none() -> None:
+    recs = [
+        {"segment": "NSE_EQ", "instrument_type": "EQ", "trading_symbol": "NOLOT",
+         "instrument_key": "NSE_EQ|X1"},
+        {"segment": "NSE_EQ", "instrument_type": "EQ", "trading_symbol": "BADLOT",
+         "instrument_key": "NSE_EQ|X2", "lot_size": 0, "tick_size": -1.0},
+        {"segment": "NSE_EQ", "instrument_type": "EQ", "trading_symbol": "FRACLOT",
+         "instrument_key": "NSE_EQ|X3", "lot_size": 2.5, "tick_size": "x"},
+        {"segment": "NSE_EQ", "instrument_type": "EQ", "trading_symbol": "BOOLLOT",
+         "instrument_key": "NSE_EQ|X4", "lot_size": True, "tick_size": None},
+    ]
+    m = UpstoxInstrumentMaster(records=recs)
+    listed = m.listings()
+    assert len(listed) == 4
+    for r in listed:
+        assert r.lot_size is None
+        assert r.tick_size is None
+        assert r.isin is None
+
+
+def test_unknown_exchange_is_refused() -> None:
+    with pytest.raises(ValueError, match="NSE or BSE"):
+        UpstoxInstrumentMaster(exchange="MCX")

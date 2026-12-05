@@ -71,6 +71,22 @@ def test_cli_ledger_command(tmp_path, stub_provider):
     assert "initial_capital" in out
 
 
+def test_cli_account_shows_unsettled_and_settled_cash(tmp_path, stub_provider):
+    db = _seed_account(tmp_path, stub_provider)
+    runner = CliRunner(env={"COLUMNS": "200"})
+    result = runner.invoke(
+        app, ["account", "--db", str(db), "--account", "t3"],
+    )
+    assert result.exit_code == 0, result.stdout
+    out = result.stdout
+    assert "Unsettled cash" in out
+    assert "Settled cash" in out
+    # The seed runs in T+0 mode: nothing is unsettled.
+    unsettled_line = next(ln for ln in out.splitlines()
+                          if "Unsettled cash" in ln)
+    assert "₹0.00" in unsettled_line
+
+
 def test_cli_verify_invariant_passes(tmp_path, stub_provider):
     db = _seed_account(tmp_path, stub_provider)
     runner = CliRunner(env={"COLUMNS": "200"})

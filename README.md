@@ -55,14 +55,18 @@ print(order.filled_avg_price, order.fees_paid)
 - **Indian fee model** — brokerage, STT, exchange charges, GST, SEBI
   charges, stamp duty, and DP charges, configurable per broker and
   date-versioned for mid-year statutory changes.
-- **T+1 settlement** with deliverable-quantity enforcement, plus same-day
-  intraday round-trips via `ProductType.INTRADAY` and 15:15 auto-square-off.
-- **Tick / lot / price-band rules** — orders snap to the symbol's tick, and
-  both order prices and execution prices are held inside the daily band.
+- **T+1 settlement** on the exchange's trading calendar, with
+  deliverable-quantity enforcement and settled / unsettled cash on the
+  account, plus same-day intraday round-trips via `ProductType.INTRADAY`
+  and 15:15 auto-square-off.
+- **Tick / lot / price-band rules** — official lot and tick sizes for NSE
+  and BSE (`papertrade-india sync-symbols`), and both order prices and
+  execution prices are held inside the daily band.
 - **Order types** — market, limit, `STOP_MARKET`, `STOP_LIMIT`, and
   `BRACKET` with full OCO semantics.
 - **Synthetic L2 order book** — uses real provider depth when available,
-  with queue-position tracking and Almgren-style market impact.
+  with Almgren-style market impact. A resting limit order waits for the
+  shares queued ahead of it at its price.
 - **Slippage**, **latency**, and **random-rejection** simulation for
   stress-testing strategy robustness.
 - **Mark-to-bid** valuation for realistic unrealized P&L.
@@ -75,9 +79,9 @@ print(order.filled_avg_price, order.fees_paid)
   depth).
 - Per-provider **circuit breakers**, **median aggregation** across sources,
   a first-wins `resilient_feed()` helper, and a name registry.
-- **Live NSE/BSE holiday calendar** from the exchange-published API, cached
-  with an offline fallback. The bundled fallback holds NSE dates only; a
-  BSE broker uses them unless you supply BSE holidays.
+- **NSE/BSE holiday calendar** — bundled exchange-published lists, with an
+  optional live source. The calendar warns once when asked about a year it
+  has no complete list for.
 
 **Engineering & safety**
 
@@ -91,45 +95,49 @@ print(order.filled_avg_price, order.fees_paid)
   a symbol master with delisting, corporate actions (splits, bonuses,
   rights and dividends),
   and a persisted event log with an in-process observability bus.
-- Multi-account support, an optional CLI, and an optional MCP server so
-  LLM agents can trade through tool calls.
+- Multi-account support, an optional CLI, a local Streamlit app, and an
+  MCP server example so LLM agents can trade through tool calls.
 
-## What's new in 0.1.1
+## What's new in 0.2.0
 
-A correctness release, with no new features. **Back up your SQLite
-database before upgrading**: migrations run when the broker opens it.
+0.2.0 closes the places where the simulator did less than its feature
+list said. **Back up your SQLite database before upgrading**: it moves to
+schema version 6 the first time 0.2.0 opens it, and older versions cannot
+open it after that.
 
-- **Upgrades keep your history.** Upgrading an old database no longer
-  deletes its trades and idempotency keys. Rows already lost by an
-  earlier upgrade cannot be restored; opening such an account logs a
-  warning.
-- **Order submission is idempotent under concurrency**, and partial
-  fills, fees, positions and cash stay consistent when fills overlap.
-- **Risk limits, cash and sellable shares are checked again at fill
-  time**, per product. Intraday square-off sells only shares bought
-  intraday.
-- **Price bands and book depth apply to the price that fills.** Orders
-  do not fill on a locked market or beyond real provider depth.
-- **DAY and AMO orders expire with the session they belong to**, and the
-  intraday cutoff is enforced.
-- **Flat fees are charged once per order**, and intraday sells pay no DP
-  charge.
-- **BSE brokers use BSE prices and calendar.** Invalid prices fall
-  through to the next provider, and provider outages are no longer read
-  as "no data".
-- **Symbols are case- and whitespace-insensitive**, including symbols
-  stored by earlier versions.
+- **Limit orders wait for the queue.** A resting limit fills at once when
+  the market trades through its price. When the market trades exactly at
+  its price, it fills after the shares estimated ahead of it have traded.
+- **Official lot and tick sizes.** `papertrade-india sync-symbols
+  --exchange NSE` (or `BSE`) loads names, ISINs, market lots and tick
+  sizes for every listed share. No credentials needed.
+- **Holiday-aware settlement.** Delivery trades settle on the next trading
+  day of the exchange calendar, and the account reports `unsettled_cash`
+  and `settled_cash`.
+- **Keys from `.env` with no code.** Importing the package reads its own
+  keys from a `.env` file in the folder you run from.
+- **Recover lost trade history.** `papertrade-india rebuild-trades`
+  rebuilds one trade per order for databases damaged by an upgrade before
+  0.1.1.
+- **Corrected holiday data.** The 2026 NSE list is regenerated from the
+  exchange's published calendar, and the 2026 BSE list is bundled.
+- **The Streamlit app and the MCP server example** now complete limit
+  orders: both run the background order watcher.
+- **Backtests on a replay clock** get fresh quotes as simulated time moves.
 
 Some behaviour changed on purpose. The ones most likely to affect an
 existing strategy:
 
-- A default broker on a feed with no bid or ask now pays the configured
-  slippage (5 bps by default). It used to fill at exactly the last price.
-- A queued order that fails an account check when it fills is rejected.
-  An order with insufficient cash used to stay pending.
-- A market-entry bracket that cannot execute raises an error. It used to
-  return a rejected parent order.
-- An AMO left unfilled expires at the close of its session.
+- A limit order at exactly its price may wait where it used to fill at
+  once. `OrderBookConfig(queue_gates_limit_fills=False)` restores the old
+  behaviour.
+- After `sync-symbols`, official tick sizes apply, so some limit prices
+  are refused, and SME shares need whole lots.
+- A split or bonus cancels open orders on that symbol, including a
+  bracket's exit legs. Place new ones after the action.
+- `CircuitBreakerProvider` raises on a failed call instead of returning
+  nothing. `PriceFeed` already handles this; code that calls a breaker
+  directly must catch `ProviderError`.
 
 The full list is in the [changelog](CHANGELOG.md).
 
@@ -139,7 +147,8 @@ The full list is in the [changelog](CHANGELOG.md).
 pip install papertrade-india               # core
 pip install 'papertrade-india[jugaad]'     # + NSE-direct fallback data
 pip install 'papertrade-india[cli]'        # + Typer/Rich CLI
-pip install 'papertrade-india[mcp]'        # + MCP server
+pip install 'papertrade-india[ui]'         # + Streamlit, for the local app
+pip install 'papertrade-india[mcp]'        # + FastMCP, for the MCP server example
 pip install 'papertrade-india[dev]'        # + tests and linting
 ```
 
@@ -165,6 +174,30 @@ cp data/india_paper.db data/india_paper.db.backup
 process first so the copy is complete. Then read the
 [changelog](CHANGELOG.md) for behaviour changes before running a strategy
 on the new version.
+
+If the broker warns that filled orders have no trade history, the database
+was damaged by an upgrade before 0.1.1. Rebuild one trade per order with:
+
+```bash
+papertrade-india rebuild-trades --db data/india_paper.db
+```
+
+### Running the Streamlit app and the MCP server
+
+The app and the MCP server are scripts in the source tree, not part of the
+installed package. Run them from a clone of this repository:
+
+```bash
+pip install -e '.[ui]'
+streamlit run app.py
+
+pip install -e '.[mcp]'
+python examples/05_mcp_server.py
+```
+
+Both start the order watcher, so limit orders fill, expire and square off.
+Set `PAPERTRADE_INDIA_WATCHER_INTERVAL` (seconds, default 5) to change how
+often it runs.
 
 ## Quickstart
 
@@ -196,6 +229,13 @@ from papertrade_india import ProductType
 
 broker.buy("RELIANCE", 10, product_type=ProductType.INTRADAY)
 broker.sell("RELIANCE", 10, product_type=ProductType.INTRADAY)
+```
+
+To use official lot and tick sizes, load them once into your database:
+
+```bash
+papertrade-india sync-symbols --db data/india_paper.db --exchange NSE
+papertrade-india sync-symbols --db data/india_paper.db --exchange BSE
 ```
 
 The full getting-started walkthrough and a worked example for **every**
@@ -237,13 +277,18 @@ The variable names are listed in [`.env.example`](.env.example) (e.g.
 `UPSTOX_ACCESS_TOKEN`, `FINNHUB_API_KEY`, `ALPHA_VANTAGE_API_KEY`,
 `DHAN_CLIENT_ID` / `DHAN_ACCESS_TOKEN`).
 
-**3. Use a `.env` file** — the library doesn't read `.env` automatically,
-so load it yourself with [python-dotenv](https://pypi.org/project/python-dotenv/):
+**3. Use a `.env` file** — copy [`.env.example`](.env.example) to `.env`
+in the folder you run from and fill in your keys. That's all: the library
+reads it when it is imported, so there is no code to add.
 
-```python
-from dotenv import load_dotenv
-load_dotenv()   # copy .env.example to .env and fill in your keys
+```bash
+cp .env.example .env      # then edit .env
+python your_script.py
 ```
+
+Only the variables listed in `.env.example` are read; anything else in the
+file is ignored. A variable already set in your shell wins over the file.
+Set `PAPERTRADE_INDIA_NO_DOTENV=1` to turn this off.
 
 ## Fee model
 
@@ -273,11 +318,13 @@ replica:
 
 | Limitation | Notes |
 |:---|:---|
-| Synthetic order book, not a real matching engine | Uses real provider depth when available; accurate for retail order sizes. True queue priority isn't reproducible from retail data. |
+| Synthetic order book, not a real matching engine | Uses real provider depth when available; accurate for retail order sizes. The queue ahead of a limit order is an estimate from the displayed book, kept in memory. |
 | Snapshot prices, not a tick stream | Fills price off the latest snapshot — negligible at daily/swing cadence. |
-| Corporate actions applied manually | Via `apply_split`, `apply_bonus`, `apply_rights` and `apply_dividend`. Resting orders are not adjusted by a split or bonus. |
+| Corporate actions applied manually | Via `apply_split`, `apply_bonus`, `apply_rights` and `apply_dividend`. A split or bonus cancels open orders on the symbol. |
 | Market orders fill in full or not at all | A market order that real provider depth cannot supply is declined; there are no partial market fills. |
-| BSE holidays are not bundled | Supply them, or use the live holiday provider. |
+| Holidays for published years only | 2026 is bundled for NSE and BSE. For later years, use the live holiday provider or pass `holidays=`; the calendar warns until it has a complete list. |
+| Settled cash is reported, not enforced | There is no withdrawal operation. |
+| Replay on a live feed uses today's prices | For a backtest without look-ahead, use a historical or stub provider with `PriceFeed(reject_future_quotes=True)`. |
 | No margin, leverage, or short selling | Cash, long-only by design. |
 | No options or F&O | Equity only. |
 

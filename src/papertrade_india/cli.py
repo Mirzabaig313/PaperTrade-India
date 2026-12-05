@@ -7,6 +7,8 @@ Usage::
     papertrade-india orders --status pending
     papertrade-india cancel-all
     papertrade-india reset --capital 1000000
+    papertrade-india rebuild-trades --account default
+    papertrade-india sync-symbols --exchange NSE
 
 The CLI is opt-in (``pip install 'papertrade-india[cli]'``); if Typer is
 not installed, importing this module raises a friendly error.
@@ -77,6 +79,8 @@ def account(
     rows = [
         ("Equity", f"₹{a.equity:,.2f}"),
         ("Cash", f"₹{a.cash:,.2f}"),
+        ("Unsettled cash", f"₹{a.unsettled_cash:,.2f}"),
+        ("Settled cash", f"₹{a.settled_cash:,.2f}"),
         ("Portfolio value", f"₹{a.portfolio_value:,.2f}"),
         ("Buying power", f"₹{a.buying_power:,.2f}"),
         ("Realized P&L", f"₹{a.realized_pl_total:,.2f}"),
@@ -203,6 +207,22 @@ def expire_day_orders(
     b = _broker(db, account_id)
     n = b.expire_stale_day_orders()
     console.print(f"[green]Expired {n} DAY order(s).[/green]")
+
+
+@app.command("rebuild-trades")
+def rebuild_trades(
+    db: str = typer.Option("data/india_paper.db", help="SQLite DB path"),
+    account_id: str = typer.Option("default", "--account", help="Account ID"),
+) -> None:
+    """Rebuild trade rows an old upgrade deleted, from the order rows.
+
+    Writes one aggregate trade per filled order that has none (per-fill
+    detail and idempotency keys are not recovered; restore a backup for
+    those). Safe to run again: a second run rebuilds nothing.
+    """
+    b = _broker(db, account_id)
+    n = b.rebuild_trade_history()
+    console.print(f"[green]Rebuilt {n} trade row(s).[/green]")
 
 
 @app.command("ledger")
@@ -336,6 +356,8 @@ def status(
     for k, v in (
         ("Equity", f"₹{a.equity:,.2f}"),
         ("Cash", f"₹{a.cash:,.2f}"),
+        ("Unsettled cash", f"₹{a.unsettled_cash:,.2f}"),
+        ("Settled cash", f"₹{a.settled_cash:,.2f}"),
         ("Portfolio value", f"₹{a.portfolio_value:,.2f}"),
         ("Buying power", f"₹{a.buying_power:,.2f}"),
         ("Realized P&L", f"₹{a.realized_pl_total:,.2f}"),
@@ -473,6 +495,60 @@ def migrate(
         )
     finally:
         raw.close()
+
+
+def _instrument_master(exchange: str):
+    """The exchange instrument master ``sync-symbols`` reads (a test seam)."""
+    from .providers.upstox_instruments import UpstoxInstrumentMaster
+
+    return UpstoxInstrumentMaster(exchange=exchange)
+
+
+@app.command("sync-symbols")
+def sync_symbols(
+    db: str = typer.Option("data/india_paper.db", help="SQLite DB path"),
+    exchange: str = typer.Option("NSE", help="Exchange to sync: NSE or BSE"),
+) -> None:
+    """Load official lot sizes, tick sizes, names and ISINs into the symbol master.
+
+    Reads the public Upstox instrument file for the exchange (no
+    credentials; cached for a day under ``data/``). Safe to run again: a
+    symbol whose data has not changed is left alone, a delisted symbol
+    stays delisted, and a value the file does not supply is never
+    cleared. Operates on the file, so there is no ``--account``.
+
+    Exits 0 on success, 1 if the instrument file cannot be loaded (the
+    database is not touched), 2 for an unknown exchange.
+    """
+    from .infrastructure.persistence import Persistence
+    from .providers.base import ProviderError
+    from .providers.upstox_instruments import sync_symbols_from_upstox
+
+    venue = exchange.strip().upper()
+    if venue not in ("NSE", "BSE"):
+        console.print(f"[red]--exchange must be NSE or BSE, got {exchange!r}.[/red]")
+        raise typer.Exit(code=2)
+
+    instruments = _instrument_master(venue)
+    try:
+        # Load before opening the database: a failed download writes nothing.
+        instruments.listings()
+    except ProviderError as e:
+        console.print(f"[red]Could not load the {venue} instrument master: {e}[/red]")
+        raise typer.Exit(code=1) from e
+
+    persistence = Persistence(db)
+    try:
+        result = sync_symbols_from_upstox(
+            persistence, exchange=venue, instruments=instruments,
+        )
+    finally:
+        persistence.close()
+    console.print(
+        f"[green]✓[/green] {venue}: Added {result.added}, updated "
+        f"{result.updated}, unchanged {result.unchanged}, skipped "
+        f"{result.skipped}.\n  Database: {db}"
+    )
 
 
 if __name__ == "__main__":  # pragma: no cover

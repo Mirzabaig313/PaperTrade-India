@@ -718,10 +718,13 @@ def test_v5_schema_matches_fresh_schema(tmp_path):
     upgraded = tmp_path / "v4_schema.db"
     _synthesize_v4(upgraded, _seed_unnormalized)
     at_v4 = schema(upgraded)
+    # v5's body on its own changes no DDL (later migrations may add
+    # indexes, so it is applied alone here).
+    _rerun_v5(upgraded)
+    assert schema(upgraded) == at_v4
     _open_broker(upgraded)
     fresh = tmp_path / "fresh_v5_schema.db"
     _open_broker(fresh)
-    assert schema(upgraded) == at_v4
     assert schema(upgraded) == schema(fresh)
 
 
@@ -772,6 +775,108 @@ def test_v5_is_a_no_op_on_already_normalized_data(tmp_path):
     before = _dump(clean)
     _rerun_v5(clean)
     assert _dump(clean) == before
+
+
+# ── v6: indexes for the intraday replay ──────────────────────────────
+
+
+_V6_INDEXES = {
+    "idx_trades_account_symbol": (
+        "trades", ["account_id", "symbol", "executed_at"]),
+    "idx_orders_account_product": ("orders", ["account_id", "product_type"]),
+}
+
+
+def _synthesize_v5(db_path) -> None:
+    """A populated file at schema version 5 (real bodies 1-5, stamped)."""
+    _synthesize_v4(db_path, _seed_unnormalized)
+    _rerun_v5(db_path)
+    raw = sqlite3.connect(db_path, isolation_level=None)
+    raw.execute("INSERT INTO schema_version (version) VALUES (5)")
+    raw.close()
+
+
+def _index_columns(db) -> dict[str, tuple[str, list[str]]]:
+    with sqlite3.connect(db) as raw:
+        out = {}
+        for name, table in raw.execute(
+            "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index' "
+            "AND name LIKE 'idx_%'"
+        ).fetchall():
+            cols = [r[2] for r in raw.execute(f"PRAGMA index_info({name})")]
+            out[name] = (table, cols)
+        return out
+
+
+def test_fresh_db_has_the_intraday_replay_indexes(tmp_path):
+    db = tmp_path / "fresh_v6.db"
+    _open_broker(db)
+    indexes = _index_columns(db)
+    for name, spec in _V6_INDEXES.items():
+        assert indexes[name] == spec
+    # Neither duplicates an index that already existed.
+    specs = list(indexes.values())
+    assert len(specs) == len({(t, tuple(c)) for t, c in specs})
+
+
+def test_one_symbol_replay_query_uses_the_symbol_index(tmp_path):
+    """No ``ANALYZE`` is ever run, so the planner must pick the index
+    from its shape alone: the one-symbol replay read (the query in
+    ``orders.state._intraday_lots``) searches by account and symbol and
+    needs no sort, and the "any intraday buy" check uses the product
+    index."""
+    db = tmp_path / "plan_v6.db"
+    _open_broker(db)
+    with sqlite3.connect(db) as raw:
+        replay = " | ".join(r[3] for r in raw.execute(
+            "EXPLAIN QUERY PLAN "
+            "SELECT t.rowid FROM trades t JOIN orders o "
+            "ON o.id = t.order_id AND o.account_id = t.account_id "
+            "WHERE t.account_id = ? AND t.symbol = ? "
+            "AND o.product_type = ? ORDER BY t.executed_at, t.rowid",
+            ("legacy", "X", "intraday")))
+        any_buy = " | ".join(r[3] for r in raw.execute(
+            "EXPLAIN QUERY PLAN SELECT 1 FROM orders WHERE account_id = ? "
+            "AND product_type = ? AND side = ? LIMIT 1",
+            ("legacy", "intraday", "buy")))
+    assert "idx_trades_account_symbol" in replay
+    assert "TEMP B-TREE" not in replay
+    assert "idx_orders_account_product" in any_buy
+
+
+def test_v6_upgrade_adds_only_indexes(tmp_path):
+    """A version-5 file gains the two indexes, keeps every row, and ends
+    with exactly the DDL a fresh install has."""
+    def schema(db) -> list[tuple]:
+        with sqlite3.connect(db) as raw:
+            return raw.execute(
+                "SELECT type, name, tbl_name, sql FROM sqlite_master "
+                "ORDER BY type, name"
+            ).fetchall()
+
+    upgraded = tmp_path / "v5_schema.db"
+    _synthesize_v5(upgraded)
+    rows_before = _dump(upgraded)
+    schema_before = schema(upgraded)
+    assert not set(_V6_INDEXES) & set(_index_columns(upgraded))
+
+    raw = sqlite3.connect(upgraded, isolation_level=None)
+    raw.row_factory = sqlite3.Row
+    assert run_migrations(raw) == [6]
+    raw.close()
+
+    assert _dump(upgraded) == rows_before
+    added = set(schema(upgraded)) - set(schema_before)
+    assert {(t, n) for t, n, _, _ in added} == {
+        ("index", name) for name in _V6_INDEXES
+    }
+    assert not set(schema_before) - set(schema(upgraded))
+    fresh = tmp_path / "fresh_v6_schema.db"
+    _open_broker(fresh)
+    assert schema(upgraded) == schema(fresh)
+    with sqlite3.connect(upgraded) as raw:
+        assert raw.execute(
+            "SELECT MAX(version) FROM schema_version").fetchone()[0] == 6
 
 
 # ── Open-time warning for trade history lost in an old upgrade ──────
@@ -912,6 +1017,141 @@ def test_cli_migrate_normalizes_stored_symbols(tmp_path):
             ("other", "XYZ", 7.0),
         ]
         assert raw.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def _damaged_db(tmp_path, name="rebuild.db"):
+    """A head-version file whose account 'legacy' lost its trade rows:
+    ord-1 fully filled, ord-2 partly filled with no ``filled_at``, ord-3
+    pending (nothing to rebuild), and another account's damaged order."""
+    db = tmp_path / name
+    _synthesize_populated_v1(db, stamped=True)
+    _open_broker(db)  # upgrade to head
+    raw = sqlite3.connect(db, isolation_level=None)
+    raw.execute("DELETE FROM idempotency_keys")
+    raw.execute("DELETE FROM trades")
+    _insert(raw, "orders", {**_ORDER_ROW, "id": "ord-2",
+                            "status": "partially_filled", "filled_qty": 3.0,
+                            "filled_avg_price": 2510.0, "fees_paid": 4.0,
+                            "realized_pl": 0.0, "filled_at": None,
+                            "created_at": "2026-01-03T10:00:00+05:30"})
+    _insert(raw, "orders", {**_ORDER_ROW, "id": "ord-3", "status": "pending",
+                            "filled_qty": 0.0, "filled_avg_price": None,
+                            "filled_at": None})
+    raw.execute("INSERT INTO account VALUES (?, ?, ?, ?)",
+                ("other", 1.0, 0.0, "2026-01-01T00:00:00+05:30"))
+    _insert(raw, "orders", {**_ORDER_ROW, "id": "ord-x",
+                            "account_id": "other"})
+    raw.close()
+    return db
+
+
+def _legacy_broker(db):
+    return IndiaPaperBroker(
+        initial_capital=999_999, db_path=db, account_id="legacy",
+        price_feed=PriceFeed(providers=[]), enforce_market_hours=False,
+    )
+
+
+def test_rebuild_trade_history_writes_one_trade_per_damaged_order(tmp_path):
+    """Each filled order without a trade gets one aggregate trade built
+    from the order row; cash, positions, orders and other accounts are
+    untouched, and an event names the rebuilt orders."""
+    db = _damaged_db(tmp_path)
+    broker = _legacy_broker(db)
+    untouched = ("account", "positions", "orders", "cash_movements",
+                 "pending_settlements")
+    before = {t: v for t, v in _dump(db).items() if t in untouched}
+
+    assert broker.rebuild_trade_history() == 2
+
+    after = _dump(db)
+    assert {t: v for t, v in after.items() if t in untouched} == before
+    with sqlite3.connect(db) as raw:
+        trades = _rows(raw, "SELECT order_id, account_id, symbol, side, "
+                            "qty, price, fees, realized_pl, executed_at "
+                            "FROM trades ORDER BY rowid")
+    assert trades == [
+        {"order_id": "ord-1", "account_id": "legacy", "symbol": "RELIANCE",
+         "side": "buy", "qty": 10.0, "price": 2500.0, "fees": 12.5,
+         "realized_pl": 0.0, "executed_at": _ORDER_ROW["filled_at"]},
+        # No filled_at: the order's created_at stands in.
+        {"order_id": "ord-2", "account_id": "legacy", "symbol": "RELIANCE",
+         "side": "buy", "qty": 3.0, "price": 2510.0, "fees": 4.0,
+         "realized_pl": 0.0, "executed_at": "2026-01-03T10:00:00+05:30"},
+    ]
+    events = broker.get_events(event_types=("trade_history_rebuilt",))
+    assert len(events) == 1
+    assert events[0].payload["count"] == 2
+    assert events[0].payload["order_ids"] == ["ord-1", "ord-2"]
+
+
+def test_rebuild_trade_history_is_idempotent_and_silences_the_warning(
+    tmp_path, caplog,
+):
+    db = _damaged_db(tmp_path, "rebuild_twice.db")
+    broker = _legacy_broker(db)
+    assert broker.rebuild_trade_history() == 2
+    snapshot = _dump(db)
+
+    assert broker.rebuild_trade_history() == 0
+    assert _dump(db) == snapshot  # no row, no second event
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=_DAMAGE_LOGGER):
+        _legacy_broker(db)
+    assert _damage_warnings(caplog) == []
+
+
+def test_rebuild_trade_history_skips_an_order_without_a_fill_price(tmp_path):
+    """``trades.price`` is NOT NULL: an order with filled quantity but no
+    average price cannot be rebuilt. It is skipped and named in the
+    event, the others are still rebuilt, and the warning keeps
+    reporting it."""
+    db = _damaged_db(tmp_path, "rebuild_null_price.db")
+    raw = sqlite3.connect(db, isolation_level=None)
+    raw.execute("UPDATE orders SET filled_avg_price = NULL WHERE id = 'ord-2'")
+    raw.close()
+    broker = _legacy_broker(db)
+
+    assert broker.rebuild_trade_history() == 1
+    with sqlite3.connect(db) as raw:
+        assert raw.execute("SELECT order_id FROM trades").fetchall() == [
+            ("ord-1",)]
+    event = broker.get_events(event_types=("trade_history_rebuilt",))[0]
+    assert event.payload["skipped_order_ids"] == ["ord-2"]
+    with sqlite3.connect(db) as raw:
+        assert warn_if_trade_history_missing(raw, "legacy") == 1
+
+
+def test_trade_history_warning_points_at_the_rebuild_command(tmp_path, caplog):
+    db = _damaged_db(tmp_path, "rebuild_warn.db")
+    with caplog.at_level(logging.WARNING, logger=_DAMAGE_LOGGER):
+        _legacy_broker(db)
+    warnings = _damage_warnings(caplog)
+    assert len(warnings) == 1
+    assert "rebuild-trades" in warnings[0]
+    assert "backup" in warnings[0]
+
+
+def test_cli_rebuild_trades_prints_the_count(tmp_path):
+    from typer.testing import CliRunner
+
+    from papertrade_india.cli import app
+
+    db = _damaged_db(tmp_path, "rebuild_cli.db")
+    runner = CliRunner(env={"COLUMNS": "200"})
+    result = runner.invoke(
+        app, ["rebuild-trades", "--db", str(db), "--account", "legacy"])
+    assert result.exit_code == 0, result.stdout
+    assert "Rebuilt 2 trade" in result.stdout
+    again = runner.invoke(
+        app, ["rebuild-trades", "--db", str(db), "--account", "legacy"])
+    assert again.exit_code == 0, again.stdout
+    assert "Rebuilt 0 trade" in again.stdout
+    with sqlite3.connect(db) as raw:
+        assert raw.execute(
+            "SELECT COUNT(*) FROM trades WHERE account_id = 'other'"
+        ).fetchone()[0] == 0
 
 
 def test_trade_history_check_never_raises(tmp_path, caplog):

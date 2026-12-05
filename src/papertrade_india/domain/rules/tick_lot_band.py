@@ -9,7 +9,13 @@ Three rules live here, one per axis the real exchange enforces:
 1. **Tick size** — limit / stop prices must be a multiple of the
    scrip's tick (₹0.05 is the NSE default for cash equity).
 2. **Lot size** — orders must be a whole multiple of the lot. Cash
-   equities are mostly lot=1; F&O contracts use real lots.
+   equities are mostly lot=1; SME-segment shares trade in large fixed
+   lots. A symbol with no lot on record uses ``default_lot_size``, or
+   is refused when ``missing_lot_size="reject"``. One exception, for
+   sells only: a sell of the account's entire holding is accepted
+   whatever the lot (the odd-lot exit), so a holding that is not a lot
+   multiple (the lot grew after it was bought, or a lot-sized buy
+   filled in part) can always be closed.
 3. **Daily price band** — orders that would fill outside ``prev_close ×
    (1 ± band_pct)`` are rejected. NSE bands are 2/5/10/20% per scrip,
    set by the exchange; this module just enforces whatever the broker
@@ -25,10 +31,16 @@ from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 
 from ..exceptions import (
+    LotSizeUnknown,
     LotSizeViolation,
     PriceBandViolation,
     TickSizeViolation,
 )
+
+# ``MicrostructureConfig.missing_lot_size`` values.
+MISSING_LOT_USE_DEFAULT = "use_default"
+MISSING_LOT_REJECT = "reject"
+_MISSING_LOT_POLICIES = frozenset({MISSING_LOT_USE_DEFAULT, MISSING_LOT_REJECT})
 
 
 @dataclass(frozen=True)
@@ -52,6 +64,22 @@ class MicrostructureConfig:
     default_tick_size: float = 0.05
     default_lot_size: int = 1
     default_band_pct: float = 0.20  # ±20%
+
+    # What to do when a symbol has no lot size on record, i.e. it is not
+    # in the symbol master. ``"use_default"`` (the default) keeps the
+    # long-standing behaviour: ``default_lot_size`` applies, so any whole
+    # quantity passes. ``"reject"`` refuses the order with
+    # :class:`LotSizeUnknown` until the lot is loaded (for example with
+    # ``papertrade-india sync-symbols``). Only consulted while
+    # ``enforce_lot_size`` is on.
+    missing_lot_size: str = MISSING_LOT_USE_DEFAULT
+
+    def __post_init__(self) -> None:
+        if self.missing_lot_size not in _MISSING_LOT_POLICIES:
+            raise ValueError(
+                f"missing_lot_size must be one of "
+                f"{sorted(_MISSING_LOT_POLICIES)}, got {self.missing_lot_size!r}",
+            )
 
 
 def round_to_tick(price: float, tick: float) -> float:
@@ -88,9 +116,19 @@ def validate_tick(price: float | None, tick: float, label: str) -> None:
         )
 
 
-def validate_lot(qty: float, lot: int) -> None:
-    """Raise :class:`LotSizeViolation` if ``qty`` isn't a multiple of ``lot``."""
+def validate_lot(qty: float, lot: int, *, holding: float | None = None) -> None:
+    """Raise :class:`LotSizeViolation` if ``qty`` isn't a multiple of ``lot``.
+
+    ``holding``: for a SELL of shares the account holds, its entire
+    current holding of the symbol. A ``qty`` equal to it is accepted
+    whatever the lot (the odd-lot exit: a holding that is not a lot
+    multiple must stay sellable), and the refusal of any other
+    non-multiple says the whole holding may be sold. Leave it ``None``
+    for buys and for sells with nothing held.
+    """
     if lot <= 1:
+        return
+    if holding is not None and holding > 0 and abs(qty - holding) <= 1e-9:
         return
     # Reject fractional qty up front (we don't model MF units here).
     if abs(qty - round(qty)) > 1e-9:
@@ -101,10 +139,32 @@ def validate_lot(qty: float, lot: int) -> None:
     if rounded_qty % lot != 0:
         nearest_down = (rounded_qty // lot) * lot
         nearest_up = nearest_down + lot
+        hint = f"Use {nearest_down} or {nearest_up}"
+        if holding is not None and holding > 0:
+            hint += f", or sell the whole holding of {holding:g}"
         raise LotSizeViolation(
-            f"qty {rounded_qty} is not a multiple of lot size {lot}. "
-            f"Use {nearest_down} or {nearest_up}.",
+            f"qty {rounded_qty} is not a multiple of lot size {lot}. {hint}.",
         )
+
+
+def require_known_lot(symbol: str, exchange: str, on_record: bool) -> None:
+    """Raise :class:`LotSizeUnknown` when ``symbol`` has no lot on record.
+
+    Called only when ``MicrostructureConfig.missing_lot_size`` is
+    ``"reject"``; the message says how to load the lot size.
+    """
+    if on_record:
+        return
+    raise LotSizeUnknown(
+        f"Lot size for {symbol} on {exchange} is unknown: the symbol is not "
+        f"in the symbol master, and missing_lot_size='reject' refuses "
+        f"orders without one. Load official lot sizes with "
+        f"`papertrade-india sync-symbols --exchange {exchange}` (or "
+        f"sync_symbols_from_upstox), register the symbol with "
+        f"SymbolMaster.upsert, or set "
+        f"MicrostructureConfig(missing_lot_size='use_default') to apply "
+        f"the default lot to unknown symbols.",
+    )
 
 
 def validate_band(
@@ -135,5 +195,8 @@ __all__ = [
     "is_aligned_to_tick",
     "validate_tick",
     "validate_lot",
+    "require_known_lot",
     "validate_band",
+    "MISSING_LOT_USE_DEFAULT",
+    "MISSING_LOT_REJECT",
 ]

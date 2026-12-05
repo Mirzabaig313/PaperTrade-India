@@ -184,6 +184,16 @@ class ProviderError(Exception):
     """
 
 
+class CircuitOpenError(ProviderError):
+    """Raised when a circuit breaker refuses a call without trying it.
+
+    The wrapped provider failed often enough that its breaker is open
+    (or a recovery probe is already in flight). Callers treat it like any
+    other :class:`ProviderError` and move on to the next source; the
+    distinct type lets them log it more quietly than a fresh failure.
+    """
+
+
 class MarketDataProvider(abc.ABC):
     """Abstract base for every market-data provider.
 

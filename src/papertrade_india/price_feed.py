@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
@@ -43,6 +44,7 @@ from .providers import (
     MarketQuote,
     YFinanceProvider,
 )
+from .providers.base import CircuitOpenError as _CircuitOpenError
 from .providers.base import ProviderError as _ProviderError
 from .providers.base import is_valid_price as _is_valid_price
 
@@ -123,6 +125,24 @@ class PriceFeed:
     and scopes every cache entry, so an NSE price is never served for a
     BSE request. An explicit ``providers`` list is used as given — the
     caller is responsible for pointing those providers at the venue.
+
+    Time
+    ----
+    ``time_source`` is a callable returning the current time in epoch
+    seconds (default :func:`time.time`). Both caches age their entries
+    against it, and quotes from legacy ``get_price`` providers are stamped
+    from it. For a replay, pass the replay clock, e.g.
+    ``time_source=lambda: clock.now().timestamp()``, so advancing the
+    clock past the cache TTL fetches a fresh quote. The broker does this
+    itself for the default feed it builds when it is given a clock.
+
+    ``reject_future_quotes`` (default False) makes the feed skip any
+    provider quote stamped later than ``time_source()``, as if that
+    provider had no price, so a replay never sees a price from its own
+    future. Live providers stamp their quotes with the present, so under a
+    replay clock set in the past a live provider is never served; replay
+    against a historical or stub provider whose quotes carry the bar's
+    time. A naive quote timestamp is read as local time.
     """
 
     def __init__(
@@ -132,6 +152,8 @@ class PriceFeed:
         short_cache_ttl_seconds: float = 5.0,
         *,
         exchange: str = "NSE",
+        time_source: Callable[[], float] | None = None,
+        reject_future_quotes: bool = False,
     ) -> None:
         self.exchange = str(getattr(exchange, "value", exchange)).upper()
         if self.exchange not in _DEFAULT_CHAINS:
@@ -139,13 +161,19 @@ class PriceFeed:
                 f"Unsupported exchange {exchange!r}; "
                 f"expected one of {sorted(_DEFAULT_CHAINS)}",
             )
-        self.cache = CachedLastKnownProvider(ttl_seconds=cache_ttl_seconds)
+        self.time_source: Callable[[], float] = time_source or time.time
+        self.reject_future_quotes = bool(reject_future_quotes)
+        self.cache = CachedLastKnownProvider(
+            ttl_seconds=cache_ttl_seconds, time_source=self.time_source,
+        )
         self.providers: list[PriceProvider | MarketDataProvider] = (
             providers
             if providers is not None
             else _DEFAULT_CHAINS[self.exchange]()
         )
-        self._short_cache = InMemoryShortCache(ttl_seconds=short_cache_ttl_seconds)
+        self._short_cache = InMemoryShortCache(
+            ttl_seconds=short_cache_ttl_seconds, time_source=self.time_source,
+        )
 
     def get_price(self, symbol: str) -> float:
         """Backwards-compatible bare-float accessor."""
@@ -196,7 +224,7 @@ class PriceFeed:
             logger.warning(
                 "Using cached price for %s — all live providers failed "
                 "(cache age: %s)",
-                symbol, datetime.now() - cached_quote.timestamp,
+                symbol, self._now() - cached_quote.timestamp,
             )
             return Quote(
                 price=cached_quote.last,
@@ -229,6 +257,10 @@ class PriceFeed:
 
     # ── Internals ─────────────────────────────────────────────────────
 
+    def _now(self) -> datetime:
+        """The feed's "now" as a naive local datetime (like ``datetime.now()``)."""
+        return datetime.fromtimestamp(self.time_source())
+
     def _call_provider(
         self,
         provider: PriceProvider | MarketDataProvider,
@@ -238,7 +270,8 @@ class PriceFeed:
 
         Accepts both legacy ``get_price(symbol) -> float | None`` providers
         and new ``MarketDataProvider``s. A non-finite or non-positive
-        price is treated like ``None`` so the chain falls through.
+        price is treated like ``None`` so the chain falls through, and so
+        is a quote from the future when ``reject_future_quotes`` is on.
         """
         quote = self._fetch(provider, symbol)
         if quote is not None and not _is_valid_price(quote.last):
@@ -248,6 +281,19 @@ class PriceFeed:
                 quote.last, symbol,
             )
             return None
+        if quote is not None and self.reject_future_quotes:
+            # Read the clock after the fetch, so a quote stamped "now" by
+            # the provider is never ahead of it.
+            now = self.time_source()
+            if quote.timestamp.timestamp() > now:
+                logger.debug(
+                    "provider %s quote for %s is stamped %s, after the "
+                    "feed's now (%s); skipping",
+                    getattr(provider, "name", type(provider).__name__),
+                    symbol, quote.timestamp.isoformat(),
+                    datetime.fromtimestamp(now).isoformat(),
+                )
+                return None
         return quote
 
     def _fetch(
@@ -259,6 +305,11 @@ class PriceFeed:
         if isinstance(provider, MarketDataProvider):
             try:
                 return provider.get_quote(symbol)
+            except _CircuitOpenError as e:
+                # An open breaker is a known, already-logged state; keep
+                # the per-call note quiet and fall through.
+                logger.debug("provider %s skipped: %s", provider.name, e)
+                return None
             except _ProviderError as e:
                 logger.warning("provider %s raised: %s", provider.name, e)
                 return None
@@ -285,7 +336,7 @@ class PriceFeed:
             return None
         return MarketQuote(
             last=last,
-            timestamp=datetime.now(),
+            timestamp=self._now(),
             source=type(provider).__name__,
             is_real_time=False,
         )
@@ -326,11 +377,6 @@ def _bse_chain() -> list[PriceProvider | MarketDataProvider]:
 
 
 _DEFAULT_CHAINS = {"NSE": _nse_chain, "BSE": _bse_chain}
-
-
-# ``time`` is only used to keep the legacy import surface stable for any
-# downstream that imported the module with ``import time``-side effects.
-_ = time
 
 
 def resilient_feed(

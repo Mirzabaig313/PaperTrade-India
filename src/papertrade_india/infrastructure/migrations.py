@@ -45,9 +45,11 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import uuid
 from collections.abc import Callable
 from typing import TypeVar
 
+from . import events as _events
 from .symbols import normalize_symbol
 
 logger = logging.getLogger(__name__)
@@ -519,6 +521,40 @@ def _v5_merge_watchlist(
         )
 
 
+# ── Migration 006: indexes for the intraday replay ─────────────────────
+
+
+@migration(6)
+def _v6_intraday_replay_indexes(conn: sqlite3.Connection) -> None:
+    """Two indexes for the reads the intraday replay makes.
+
+    - ``trades(account_id, symbol, executed_at)``: a one-symbol replay
+      (every ``sellable_qty`` and square-off check) reads only that
+      symbol's trades, already in replay order, instead of walking the
+      account's whole trade history through ``(account_id,
+      executed_at)``. The trailing ``executed_at`` matters: the package
+      never runs ``ANALYZE``, and without statistics SQLite prefers the
+      existing ``(account_id, executed_at)`` index (it gives the ORDER
+      BY for free) over a plain ``(account_id, symbol)`` one, which then
+      goes unused.
+    - ``orders(account_id, product_type)``: the "does this account have
+      any INTRADAY buy" check that lets an account without intraday
+      trading skip the replay.
+
+    Pure index migration: no table, column or row changes, and
+    ``IF NOT EXISTS`` so a fresh install and an upgraded file end with
+    the same schema.
+    """
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_trades_account_symbol "
+        "ON trades(account_id, symbol, executed_at)",
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_orders_account_product "
+        "ON orders(account_id, product_type)",
+    )
+
+
 # ── Public API ─────────────────────────────────────────────────────────
 
 
@@ -631,9 +667,14 @@ def warn_if_trade_history_missing(
 
     Builds before the foreign-key fix in :func:`run_migrations` deleted
     ``trades`` (and ``idempotency_keys``) rows while keeping ``orders``
-    when they upgraded a first-version database. The rows cannot be
-    rebuilt from what remains, so the only remedy is a backup; this
-    check makes the damage visible instead of silent.
+    when they upgraded a first-version database. This check makes the
+    damage visible instead of silent, and the warning names the two
+    remedies: ``papertrade-india rebuild-trades``
+    (:func:`rebuild_trade_history`, one aggregate trade per order) or a
+    backup taken before the upgrade (the only source of per-fill
+    detail). Once the history has been rebuilt the check finds nothing
+    and stays quiet; an order that could not be rebuilt (no fill price)
+    is still counted.
 
     Read-only and never raises: any error is logged at DEBUG and the
     function returns 0. Cost is one query whose two sides are each
@@ -657,11 +698,105 @@ def warn_if_trade_history_missing(
         logger.warning(
             "Account %r has %d filled order(s) with no trade rows: trade "
             "history for those orders is missing (lost in an upgrade by an "
-            "older version of this package) and cannot be rebuilt. Restore "
-            "it from a backup taken before the upgrade.",
-            account_id, missing,
+            "older version of this package). Run `papertrade-india "
+            "rebuild-trades --account %s` to rebuild one aggregate trade "
+            "per order from the order rows, or restore a backup taken "
+            "before the upgrade for per-fill detail.",
+            account_id, missing, account_id,
         )
     return missing
+
+
+EmitFn = Callable[..., None]
+
+
+def rebuild_trade_history(
+    conn: sqlite3.Connection,
+    account_id: str,
+    recorded_at_iso: str,
+    emit: EmitFn | None = None,
+) -> int:
+    """Rebuild the trade rows an old upgrade deleted, from the orders.
+
+    For every order of ``account_id`` with ``filled_qty > 0`` and no
+    trade row, insert ONE trade built from the order's aggregate
+    values: ``filled_qty`` as quantity, ``filled_avg_price`` as price,
+    ``fees_paid``, ``realized_pl``, side and symbol, executed at
+    ``filled_at`` (``created_at`` when that is NULL). Rows are inserted
+    oldest first, so their rowids follow their timestamps.
+
+    What is recovered: one aggregate trade per order, enough for the
+    trade history, the per-product inventory replay and the
+    "missing history" warning to agree with the order rows. What is NOT
+    recovered: per-fill detail (a partially filled order's slices, each
+    at its own price and time) and the idempotency keys, which named
+    requests, not fills; only a backup taken before the upgrade has
+    those. The rebuilt rows get new rowids above every existing trade,
+    so a split or bonus applied before the rebuild does not count them
+    among the trades it rescaled; the orders such old upgrades damaged
+    predate intraday trading, so they open no intraday lots either way.
+
+    The ``trades`` table has no column to mark a row as reconstructed,
+    so the record of what was rebuilt is the ``trade_history_rebuilt``
+    event (payload: ``count``, ``order_ids`` and, when any, the
+    ``skipped_order_ids``). An order with filled quantity but no average
+    fill price cannot be rebuilt (``trades.price`` is NOT NULL): it is
+    skipped, named in the event, and still reported by
+    :func:`warn_if_trade_history_missing`.
+
+    Run it inside the caller's write transaction (``BEGIN IMMEDIATE``):
+    every row and the event commit together. Idempotent: a second run
+    finds no order without a trade, inserts nothing and records no
+    event. Never touches cash, positions, the ledger or the order rows.
+    ``emit``, when given, is called as ``emit(conn, event_type=...,
+    payload=...)`` to record the event (the broker passes its context's
+    emitter so subscribers hear about it); otherwise the event is
+    written with :func:`infrastructure.events.emit`. Returns the number
+    of trades rebuilt.
+    """
+    rows = conn.execute(
+        "SELECT id, symbol, side, filled_qty, filled_avg_price, fees_paid, "
+        "realized_pl, COALESCE(filled_at, created_at) AS executed_at "
+        "FROM orders WHERE account_id = ? AND filled_qty > 0 "
+        "AND id NOT IN (SELECT order_id FROM trades WHERE account_id = ?) "
+        "ORDER BY COALESCE(filled_at, created_at), id",
+        (account_id, account_id),
+    ).fetchall()
+    rebuilt: list[str] = []
+    skipped: list[str] = []
+    for r in rows:
+        (order_id, symbol, side, qty, price, fees, realized_pl,
+         executed_at) = tuple(r)
+        if price is None:
+            skipped.append(order_id)
+            continue
+        conn.execute(
+            "INSERT INTO trades "
+            "(id, order_id, account_id, symbol, side, qty, price, fees, "
+            "realized_pl, executed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (uuid.uuid4().hex[:12], order_id, account_id, symbol, side,
+             qty, price, fees or 0.0, realized_pl or 0.0, executed_at),
+        )
+        rebuilt.append(order_id)
+    if rebuilt:
+        payload: dict = {"count": len(rebuilt), "order_ids": rebuilt}
+        if skipped:
+            payload["skipped_order_ids"] = skipped
+        if emit is not None:
+            emit(conn, event_type="trade_history_rebuilt", payload=payload)
+        else:
+            _events.emit(conn, event_type="trade_history_rebuilt",
+                         recorded_at_iso=recorded_at_iso,
+                         account_id=account_id, payload=payload)
+        logger.info("Rebuilt %d trade row(s) for account %r from its "
+                    "orders", len(rebuilt), account_id)
+    if skipped:
+        logger.warning(
+            "Account %r: %d filled order(s) have no average fill price and "
+            "their trade could not be rebuilt: %s",
+            account_id, len(skipped), ", ".join(skipped),
+        )
+    return len(rebuilt)
 
 
 # ── Internals ──────────────────────────────────────────────────────────

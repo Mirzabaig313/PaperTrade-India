@@ -186,7 +186,27 @@ class Order:
 
 @dataclass(frozen=True)
 class Account:
-    """Account summary: cash, holdings value, P&L."""
+    """Account summary: cash, holdings value, P&L.
+
+    Settled and unsettled cash (a simplified T+1 model): the proceeds
+    of a delivery sell, net of fees, are added to ``cash`` at once and
+    can be used to buy again the same day. Until the next trading day
+    (the settlement date) they also count in ``unsettled_cash`` and are
+    left out of ``settled_cash``, the part a real account would let you
+    withdraw. The simulator has no payout or withdrawal operation, so
+    the split is reported, never enforced. Intraday trades and T+0 mode
+    produce no unsettled cash.
+
+    ``unsettled_cash``:
+        Delivery-sell proceeds, net of fees, whose settlement date has
+        not arrived on the broker's clock. Defaults to 0.
+    ``settled_cash``:
+        ``cash - unsettled_cash``, never below zero. It is 0 once
+        unsettled proceeds have been spent on a buy, so the two fields
+        need not add up to ``cash``. Computed from ``cash`` and
+        ``unsettled_cash`` when not given, so it is always a float on a
+        constructed ``Account``.
+    """
 
     account_id: str
     equity: float                    # cash + portfolio_value
@@ -197,6 +217,15 @@ class Account:
     unrealized_pl_total: float       # Sum across positions
     currency: Currency = "INR"
     updated_at: datetime = field(default_factory=datetime.now)
+    unsettled_cash: float = 0.0      # Unsettled delivery-sell proceeds
+    settled_cash: float | None = None  # Withdrawable; computed if None
+
+    def __post_init__(self) -> None:
+        if self.settled_cash is None:
+            object.__setattr__(
+                self, "settled_cash",
+                max(0.0, self.cash - self.unsettled_cash),
+            )
 
 
 @dataclass(frozen=True)

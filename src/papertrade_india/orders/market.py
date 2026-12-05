@@ -170,6 +170,15 @@ def _write_market_fill(
     return realized_pl
 
 
+def _release_queues(ctx: BrokerContext, symbol: str) -> None:
+    """Drop the queue levels of ``symbol`` no open limit rests at any
+    more (after a commit that may have ended one, see
+    :func:`orders.book_helpers.release_limit_queues`)."""
+    from .book_helpers import release_limit_queues  # noqa: PLC0415
+
+    release_limit_queues(ctx, (symbol,))
+
+
 def _log_fill(side: OrderSide, qty: float, symbol: str, price: float,
               fees: float, realized_pl: float) -> None:
     """Log a committed market fill."""
@@ -243,6 +252,7 @@ def square_off_sell(
         if _state.intraday_open_qty(ctx, conn, symbol) <= _QTY_EPSILON:
             _state.cancel_intraday_bracket_legs(ctx, conn, symbol)
     ctx.drain_pending_events()
+    _release_queues(ctx, symbol)
     if sell_qty:
         _log_fill(side, sell_qty, symbol, price, fees_total, realized_pl)
     return sell_qty
@@ -369,12 +379,13 @@ def fill_pending_market(
       :func:`orders.state.revalidate_fill` (for a buy, including the
       per-order notional cap at this fill price, which is what holds a
       buy stop or an AMO priced at submission below its fill; for an
-      INTRADAY bracket stop leg, the open intraday balance). Before
-      that, an INTRADAY bracket stop leg larger than the open intraday
-      balance (some of the bracket's shares were sold by hand) is
-      shrunk to the balance and filled at that size, its ``qty``
-      rewritten to match (:func:`orders.state.bracket_exit_fill_qty`);
-      only a leg with no intraday shares open is refused. A failure
+      INTRADAY bracket stop leg, what its own bracket still holds,
+      never more than the symbol's open intraday balance). Before
+      that, an INTRADAY bracket stop leg larger than that (some of the
+      bracket's shares were sold by hand) is shrunk to it and filled at
+      that size, its ``qty`` rewritten to match
+      (:func:`orders.state.bracket_exit_fill_qty`); only a leg whose
+      bracket has no intraday shares open is refused. A failure
       commits the order
       to a terminal state with ``rejection_reason`` (cancelling a bracket
       parent's children) and raises :class:`OrderRejectedAtFill` after
@@ -432,6 +443,9 @@ def fill_pending_market(
             _apply_pending_fill(ctx, conn, order, price, fees.total, now)
 
     ctx.drain_pending_events()
+    # A bracket leg's fill cancels its LIMIT sibling (OCO), and a
+    # rejected parent cancels its children: drop their queue levels.
+    _release_queues(ctx, order.symbol)
     if rejection is not None:
         raise OrderRejectedAtFill(
             f"Order {order_id} rejected at fill: {rejection}"
@@ -448,8 +462,8 @@ def _apply_pending_fill(
 ) -> None:
     """Write a validated full fill of a pending market order.
 
-    ``order.qty`` is written back too: a bracket exit leg shrunk to the
-    open intraday balance is recorded at the size it filled.
+    ``order.qty`` is written back too: a bracket exit leg shrunk to what
+    its bracket still holds is recorded at the size it filled.
     """
     conn.execute(
         "UPDATE orders SET status = ?, qty = ?, filled_qty = ?, "

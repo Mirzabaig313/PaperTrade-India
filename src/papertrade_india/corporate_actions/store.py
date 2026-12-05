@@ -43,8 +43,13 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from fractions import Fraction
+from typing import TYPE_CHECKING
 
+from ..infrastructure.order_cancellation import cancel_open_orders_for_symbol
 from ..infrastructure.symbols import normalize_symbol
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .._context import BrokerContext
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS corporate_actions (
@@ -225,6 +230,32 @@ def record_dividend(
         ),
     )
     return action_id
+
+
+def cancel_resting_orders(
+    ctx: BrokerContext,
+    conn: sqlite3.Connection,
+    symbol: str,
+    reason: str,
+) -> list[str]:
+    """Cancel the account's open orders in ``symbol`` for a split or bonus.
+
+    Exchange practice: unexecuted orders in a security are cancelled
+    when a corporate action that changes its share count takes effect,
+    since their quantities and prices no longer mean what they did. Run
+    in the action's transaction; writes status CANCELLED,
+    ``cancelled_at``, ``rejection_reason = reason`` and one
+    ``order_cancelled`` event (``reason="corporate_action"``) per order,
+    exactly as a user cancel would, leaving whatever a partially filled
+    order already filled untouched
+    (:func:`infrastructure.order_cancellation.cancel_open_orders_for_symbol`).
+    Returns the cancelled order ids. The caller empties the symbol's
+    in-memory book queue after the commit.
+    """
+    return cancel_open_orders_for_symbol(
+        conn, ctx.account_id, symbol, reason, ctx.now_iso(), ctx.emit,
+        event_reason="corporate_action",
+    )
 
 
 def last_trade_rowid(conn: sqlite3.Connection, account_id: str) -> int:

@@ -26,6 +26,7 @@ from datetime import date, datetime
 
 from .base import (
     OHLCV,
+    CircuitOpenError,
     MarketDataProvider,
     MarketQuote,
     ProviderCapability,
@@ -186,7 +187,9 @@ class CompositeProvider(MarketDataProvider):
         A child that raises or answers nothing is skipped. If every child
         raised, the last error is re-raised as :class:`ProviderError` so a
         total outage isn't reported as "unknown symbol" (which a circuit
-        breaker wrapping this composite would count as healthy).
+        breaker wrapping this composite would count as healthy). A child
+        wrapped in a :class:`CircuitBreakerProvider` whose breaker is open
+        raises :class:`CircuitOpenError`, so it counts as a failed child.
         """
         if not self._providers:
             return None
@@ -229,7 +232,8 @@ class CompositeProvider(MarketDataProvider):
         ``OHLCV_INTRADAY`` (otherwise) are asked. A child that raises or
         returns nothing is skipped. If every asked child raised, the last
         :class:`ProviderError` is re-raised so an outage isn't reported
-        as "no bars".
+        as "no bars". A child behind an open circuit breaker counts as a
+        failed child.
         """
         cap = (
             ProviderCapability.OHLCV_DAILY
@@ -245,7 +249,10 @@ class CompositeProvider(MarketDataProvider):
             try:
                 bars = p.get_history(symbol, start, end, interval)
             except Exception as e:  # noqa: BLE001 — defensive
-                logger.warning("provider %s history raised: %s", p.name, e)
+                if isinstance(e, CircuitOpenError):
+                    logger.debug("provider %s history skipped: %s", p.name, e)
+                else:
+                    logger.warning("provider %s history raised: %s", p.name, e)
                 failed += 1
                 last_error = e if isinstance(e, ProviderError) else ProviderError(str(e))
                 continue
@@ -288,6 +295,10 @@ class CompositeProvider(MarketDataProvider):
         """``(quote, None)`` on an answer, ``(None, error)`` if the child raised."""
         try:
             q = p.get_quote(symbol)
+        except CircuitOpenError as e:
+            # Open breaker: counts as this child failing, logged quietly.
+            logger.debug("provider %s skipped: %s", p.name, e)
+            return None, e
         except Exception as e:  # noqa: BLE001 — defensive; the error is returned, not dropped
             logger.warning("provider %s raised: %s", p.name, e)
             return None, _as_provider_error(e)

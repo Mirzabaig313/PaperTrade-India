@@ -57,6 +57,20 @@ def apply(
     moment, which tells the intraday replay which trades came before
     the split even when they share its timestamp.
 
+    Resting orders: as on the exchange, the account's unexecuted orders
+    in the symbol are cancelled when the split takes effect, in the same
+    transaction and whether or not the account holds it, because their
+    quantities and limit, stop and target prices are wrong by the split
+    factor. Every open (PENDING or PARTIALLY_FILLED) order of any type
+    is cancelled, AMO and GTT orders and bracket parents and legs
+    included, with ``rejection_reason`` "cancelled by N:D split" and an
+    ``order_cancelled`` event each (see
+    :func:`store.cancel_resting_orders`). A partially filled order keeps
+    what it filled. A bracket whose entry already filled loses its open
+    exit legs too, so that position is then UNPROTECTED: place new stop
+    and target orders at post-split prices. The symbol's in-memory
+    order-book queue is emptied after the commit.
+
     Returns the action id. Idempotency is *not* enforced — calling twice
     applies the split twice. Wrap in your own dedup if needed.
     """
@@ -77,35 +91,29 @@ def apply(
             applied_at_iso=now,
             notes=notes,
         )
+        cancelled = _store.cancel_resting_orders(
+            ctx, conn, symbol, f"cancelled by {ratio_num}:{ratio_den} split",
+        )
         existing = conn.execute(
             "SELECT qty, avg_cost FROM positions "
             "WHERE account_id = ? AND symbol = ?",
             (ctx.account_id, symbol),
         ).fetchone()
-        if existing is None:
-            logger.info(
-                "SPLIT %s %d:%d recorded; no holding to adjust",
-                symbol, ratio_num, ratio_den,
+        if existing is not None:
+            old_qty = existing["qty"]
+            old_avg = existing["avg_cost"]
+            new_qty = old_qty * (ratio_num / ratio_den)
+            new_avg = old_avg * (ratio_den / ratio_num)
+            conn.execute(
+                "UPDATE positions SET qty = ?, avg_cost = ? "
+                "WHERE account_id = ? AND symbol = ?",
+                (new_qty, new_avg, ctx.account_id, symbol),
             )
-            return action_id
-
-        old_qty = existing["qty"]
-        old_avg = existing["avg_cost"]
-        new_qty = old_qty * (ratio_num / ratio_den)
-        new_avg = old_avg * (ratio_den / ratio_num)
-        conn.execute(
-            "UPDATE positions SET qty = ?, avg_cost = ? "
-            "WHERE account_id = ? AND symbol = ?",
-            (new_qty, new_avg, ctx.account_id, symbol),
-        )
-        ctx.settlement.rescale_pending_buys(
-            conn, account_id=ctx.account_id, symbol=symbol,
-            factor=ratio_num / ratio_den,
-        )
-        ctx.emit(
-            conn,
-            event_type="corporate_action",
-            payload={
+            ctx.settlement.rescale_pending_buys(
+                conn, account_id=ctx.account_id, symbol=symbol,
+                factor=ratio_num / ratio_den,
+            )
+            payload = {
                 "type": "split",
                 "symbol": symbol,
                 "ratio_num": ratio_num,
@@ -116,10 +124,21 @@ def apply(
                 "last_trade_rowid": _store.last_trade_rowid(
                     conn, ctx.account_id,
                 ),
-            },
-        )
+            }
+            if cancelled:
+                payload["cancelled_order_ids"] = cancelled
+            ctx.emit(conn, event_type="corporate_action", payload=payload)
 
+    if cancelled:
+        ctx.book_sim.clear_queue(symbol)
     ctx.drain_pending_events()
+    if existing is None:
+        logger.info(
+            "SPLIT %s %d:%d recorded; no holding to adjust (%d open "
+            "order(s) cancelled)", symbol, ratio_num, ratio_den,
+            len(cancelled),
+        )
+        return action_id
     logger.info(
         "SPLIT %s %d:%d applied to %s: %g → %g shares (avg ₹%.4f → ₹%.4f)",
         symbol, ratio_num, ratio_den, ctx.account_id,

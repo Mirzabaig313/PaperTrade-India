@@ -7,6 +7,12 @@ SQLite files in ``tmp_path``.
 
 from __future__ import annotations
 
+import os
+
+# Set before the package is imported: importing it loads ./.env, and the
+# suite must never pick up a developer's real credentials.
+os.environ.setdefault("PAPERTRADE_INDIA_NO_DOTENV", "1")
+
 import sys
 from pathlib import Path
 

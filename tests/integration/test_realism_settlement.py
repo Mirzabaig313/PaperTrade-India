@@ -887,6 +887,60 @@ def test_bracket_target_leg_after_a_partial_manual_sell_closes_the_rest(
     assert broker.verify_cash_invariant()
 
 
+def test_bracket_leg_is_capped_by_its_own_bracket_not_the_symbol(
+    tmp_path, price_feed, stub_provider,
+) -> None:
+    """Two intraday brackets on one symbol share its open intraday
+    balance (50 + 30). A leg of the 50-share bracket may fill at most
+    what its own bracket still holds (parent fill minus what both of its
+    legs sold), never the other bracket's shares, and is refused only
+    when its own bracket holds nothing."""
+    from dataclasses import replace
+
+    from papertrade_india import OrderSide, OrderStatus, OrderType
+    from papertrade_india.orders import state as _state
+
+    broker, clock, a = _settled_delivery_then_intraday_bracket(
+        tmp_path, price_feed, stub_provider,
+    )
+    b = broker.buy("RELIANCE", 30, order_type=OrderType.BRACKET,
+                   stop_price=2400.0, target_price=2600.0,
+                   product_type=ProductType.INTRADAY)
+    assert b.status == OrderStatus.FILLED
+    _, a_stop = _bracket_children(broker, a.id)
+    ctx = broker._ctx
+
+    with broker.persistence.read() as conn:
+        assert _state.intraday_open_qty(ctx, conn, "RELIANCE") == 80
+        # A leg asking for more than its bracket holds is shrunk to the
+        # bracket's 50, not the symbol's 80.
+        oversized = replace(a_stop, qty=80)
+        assert _state.bracket_exit_fill_qty(ctx, conn, oversized, 80) == 50
+        with pytest.raises(InsufficientSharesError):
+            _state.revalidate_fill(
+                ctx, conn, OrderSide.SELL, "RELIANCE", 80, 2390.0, 0.0,
+                ProductType.INTRADAY, order=oversized,
+            )
+
+    # A's target sells 20 of its 50: A's legs may now take 30 together.
+    with broker.persistence.transaction() as conn:
+        conn.execute("UPDATE orders SET filled_qty = 20 WHERE id = ?",
+                     (_bracket_children(broker, a.id)[0].id,))
+    with broker.persistence.read() as conn:
+        assert _state.bracket_exit_fill_qty(ctx, conn, a_stop, 50) == 30
+
+    # A's legs have sold all 50: B's 30 open shares are not A's to sell.
+    with broker.persistence.transaction() as conn:
+        conn.execute("UPDATE orders SET filled_qty = 50 WHERE id = ?",
+                     (_bracket_children(broker, a.id)[0].id,))
+    with broker.persistence.read() as conn, \
+            pytest.raises(InsufficientSharesError):
+        _state.revalidate_fill(
+            ctx, conn, OrderSide.SELL, "RELIANCE", 30, 2390.0, 0.0,
+            ProductType.INTRADAY, order=replace(a_stop, qty=30),
+        )
+
+
 def test_plain_intraday_sell_may_still_sell_settled_delivery_shares(
     tmp_path, price_feed, stub_provider,
 ) -> None:
@@ -1218,3 +1272,356 @@ def test_intraday_replay_matches_a_full_replay_of_a_mixed_history(
     assert per_symbol == pytest.approx(
         {s: want_open.get(s, 0.0) for s in per_symbol},
     )
+
+
+# ── Holiday-aware settlement dates and unsettled sale proceeds ────────
+
+
+def _fixture_calendar(tmp_path, holidays=(), exchange="NSE"):
+    """A calendar knowing only ``holidays`` (no bundled holiday data)."""
+    from papertrade_india import NSECalendar
+
+    empty = tmp_path / "no-holiday-files"
+    empty.mkdir(exist_ok=True)
+    return NSECalendar(holidays_dir=empty, exchange=exchange,
+                       holidays=list(holidays))
+
+
+def _cash_broker(tmp_path, price_feed, clock, *, calendar=None,
+                 mode=SettlementMode.T_PLUS_1, partial=False,
+                 db_name="cash.db", **kwargs):
+    """A deterministic broker: no slippage, latency, rejections or book,
+    so every cash movement is the trade value and its fees."""
+    from papertrade_india import (
+        IndiaPaperBroker,
+        LatencyConfig,
+        OrderBookConfig,
+        PartialFillConfig,
+        RejectionConfig,
+        SlippageConfig,
+    )
+
+    if partial:
+        pf = PartialFillConfig(enabled=True, max_pct_per_tick=0.5,
+                               min_fill_qty=1)
+    else:
+        pf = PartialFillConfig(enabled=False)
+    return IndiaPaperBroker(
+        initial_capital=1_000_000,
+        db_path=tmp_path / db_name,
+        price_feed=price_feed,
+        calendar=calendar,
+        enforce_market_hours=False,
+        enforce_fresh_prices=False,
+        settlement_config=SettlementConfig(mode=mode),
+        order_book_config=OrderBookConfig(enabled=False),
+        slippage_config=SlippageConfig(bps=0.0),
+        latency_config=LatencyConfig(submit_ms_mean=0.0),
+        rejection_config=RejectionConfig(rate=0.0),
+        partial_fill_config=pf,
+        mark_to_bid=False,
+        clock=clock,
+        **kwargs,
+    )
+
+
+def _sell_rows(broker):
+    with broker.persistence.read() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM pending_settlements WHERE side = 'sell' "
+            "ORDER BY created_at",
+        )]
+
+
+def _cash(broker) -> float:
+    return broker.get_account().cash
+
+
+def _sell_after_settled_buy(broker, clock, sell_day, qty=10,
+                            symbol="RELIANCE"):
+    """Buy ``qty`` a week before ``sell_day`` (settled by then), then
+    sell it at 11:00 on ``sell_day``. Returns the cash the sale added."""
+    from datetime import timedelta
+
+    clock.set(datetime.combine(sell_day - timedelta(days=7), time(10, 0)))
+    broker.buy(symbol, qty)
+    clock.set(datetime.combine(sell_day, time(11, 0)))
+    broker.settle_due()
+    before = _cash(broker)
+    broker.sell(symbol, qty)
+    return _cash(broker) - before
+
+
+def test_broker_hands_its_calendar_to_the_settlement_engine(
+    tmp_path, price_feed,
+) -> None:
+    from papertrade_india import Exchange
+
+    clock = ReplayClock(start_at=datetime(2026, 5, 22, 10, 0))
+    nse = _cash_broker(tmp_path, price_feed, clock, db_name="nse.db")
+    assert nse.settlement.calendar is nse.calendar
+    bse = _cash_broker(tmp_path, price_feed, clock, db_name="bse.db",
+                       exchange=Exchange.BSE)
+    assert bse.settlement.calendar is bse.calendar
+    assert bse.settlement.calendar.exchange == "BSE"
+
+
+def test_friday_sale_settles_monday(tmp_path, price_feed) -> None:
+    from datetime import date
+
+    clock = ReplayClock(start_at=datetime(2026, 5, 15, 10, 0))
+    broker = _cash_broker(tmp_path, price_feed, clock,
+                          calendar=_fixture_calendar(tmp_path))
+    _sell_after_settled_buy(broker, clock, date(2026, 5, 22))
+    assert _sell_rows(broker)[0]["settle_on"] == "2026-05-25"
+
+
+def test_sale_before_a_holiday_settles_after_it(tmp_path, price_feed) -> None:
+    from datetime import date
+
+    clock = ReplayClock(start_at=datetime(2026, 5, 26, 10, 0))
+    broker = _cash_broker(
+        tmp_path, price_feed, clock,
+        calendar=_fixture_calendar(tmp_path, [date(2026, 6, 3)]),
+    )
+    _sell_after_settled_buy(broker, clock, date(2026, 6, 2))
+    assert _sell_rows(broker)[0]["settle_on"] == "2026-06-04"
+    # On the holiday the proceeds are still unsettled.
+    clock.set(datetime(2026, 6, 3, 12, 0))
+    assert broker.get_account().unsettled_cash > 0
+    clock.set(datetime(2026, 6, 4, 9, 0))
+    assert broker.get_account().unsettled_cash == 0.0
+
+
+def test_friday_sale_before_a_monday_holiday_settles_tuesday(
+    tmp_path, price_feed,
+) -> None:
+    from datetime import date
+
+    clock = ReplayClock(start_at=datetime(2026, 5, 29, 10, 0))
+    broker = _cash_broker(
+        tmp_path, price_feed, clock,
+        calendar=_fixture_calendar(tmp_path, [date(2026, 6, 8)]),
+    )
+    _sell_after_settled_buy(broker, clock, date(2026, 6, 5))
+    assert _sell_rows(broker)[0]["settle_on"] == "2026-06-09"
+
+
+def test_bse_broker_settles_on_the_bse_calendar(tmp_path, price_feed) -> None:
+    import json
+    from datetime import date
+
+    from papertrade_india import Exchange, NSECalendar
+
+    hol = tmp_path / "holidays"
+    hol.mkdir()
+    # BSE closed Wednesday 3 June, NSE closed Thursday 4 June.
+    (hol / "bse_holidays_2026.json").write_text(
+        json.dumps({"holidays": ["2026-06-03"]}))
+    (hol / "nse_holidays_2026.json").write_text(
+        json.dumps({"holidays": ["2026-06-04"]}))
+    clock = ReplayClock(start_at=datetime(2026, 5, 26, 10, 0))
+    broker = _cash_broker(
+        tmp_path, price_feed, clock, exchange=Exchange.BSE,
+        calendar=NSECalendar(holidays_dir=hol, exchange="BSE"),
+    )
+    _sell_after_settled_buy(broker, clock, date(2026, 6, 2))
+    assert _sell_rows(broker)[0]["settle_on"] == "2026-06-04"
+
+
+def test_delivery_buy_before_a_holiday_is_sellable_after_it(
+    tmp_path, price_feed,
+) -> None:
+    from datetime import date
+
+    clock = ReplayClock(start_at=datetime(2026, 6, 2, 10, 0))
+    broker = _cash_broker(
+        tmp_path, price_feed, clock,
+        calendar=_fixture_calendar(tmp_path, [date(2026, 6, 3)]),
+    )
+    broker.buy("RELIANCE", 10)
+    clock.set(datetime(2026, 6, 3, 10, 0))
+    broker.settle_due()
+    with pytest.raises(InsufficientSharesError):
+        broker.sell("RELIANCE", 10)
+    clock.set(datetime(2026, 6, 4, 10, 0))
+    broker.settle_due()
+    assert broker.sell("RELIANCE", 10).filled_qty == 10
+
+
+def test_unsettled_cash_appears_after_a_delivery_sell(
+    tmp_path, price_feed,
+) -> None:
+    from datetime import date
+
+    clock = ReplayClock(start_at=datetime(2026, 5, 15, 10, 0))
+    broker = _cash_broker(tmp_path, price_feed, clock,
+                          calendar=_fixture_calendar(tmp_path))
+    before = broker.get_account()
+    assert before.unsettled_cash == 0.0
+    assert before.settled_cash == pytest.approx(before.cash)
+
+    credited = _sell_after_settled_buy(broker, clock, date(2026, 5, 22))
+    a = broker.get_account()
+    assert credited > 0
+    # Net of fees: exactly what the sale added to cash.
+    assert a.unsettled_cash == pytest.approx(credited)
+    assert a.settled_cash == pytest.approx(a.cash - credited)
+    assert a.buying_power == pytest.approx(a.cash)  # still usable to buy
+    assert broker.verify_cash_invariant()
+
+
+def test_unsettled_cash_clears_on_the_settlement_date_without_a_watcher(
+    tmp_path, price_feed,
+) -> None:
+    from datetime import date
+
+    clock = ReplayClock(start_at=datetime(2026, 5, 15, 10, 0))
+    broker = _cash_broker(tmp_path, price_feed, clock,
+                          calendar=_fixture_calendar(tmp_path))
+    _sell_after_settled_buy(broker, clock, date(2026, 5, 22))
+    clock.set(datetime(2026, 5, 24, 23, 59))  # Sunday: still pending
+    assert broker.get_account().unsettled_cash > 0
+    clock.set(datetime(2026, 5, 25, 0, 1))
+    a = broker.get_account()
+    assert a.unsettled_cash == 0.0
+    assert a.settled_cash == pytest.approx(a.cash)
+    # Nothing ran settle_due: the row is still pending, the read is not
+    # a write.
+    assert _sell_rows(broker)[0]["status"] == "pending"
+    assert broker.verify_cash_invariant()
+
+
+def test_unsettled_cash_clears_after_a_restart_past_the_settlement_date(
+    tmp_path, price_feed,
+) -> None:
+    from datetime import date
+
+    clock = ReplayClock(start_at=datetime(2026, 5, 15, 10, 0))
+    cal = _fixture_calendar(tmp_path)
+    broker = _cash_broker(tmp_path, price_feed, clock, calendar=cal)
+    _sell_after_settled_buy(broker, clock, date(2026, 5, 22))
+    assert broker.get_account().unsettled_cash > 0
+
+    later = ReplayClock(start_at=datetime(2026, 5, 27, 10, 0))
+    reopened = _cash_broker(tmp_path, price_feed, later, calendar=cal)
+    a = reopened.get_account()
+    assert a.unsettled_cash == 0.0
+    assert a.settled_cash == pytest.approx(a.cash)
+    assert reopened.verify_cash_invariant()
+
+
+def test_unsettled_cash_clears_when_the_watcher_rolls_the_day(
+    tmp_path, price_feed,
+) -> None:
+    from datetime import date
+
+    clock = ReplayClock(start_at=datetime(2026, 5, 15, 10, 0))
+    broker = _cash_broker(tmp_path, price_feed, clock,
+                          calendar=_fixture_calendar(tmp_path))
+    _sell_after_settled_buy(broker, clock, date(2026, 5, 22))
+    w = LimitOrderWatcher(broker, interval_seconds=999,
+                          auto_square_off_intraday=False)
+    w.tick()
+    assert broker.get_account().unsettled_cash > 0
+    assert _sell_rows(broker)[0]["status"] == "pending"
+
+    clock.set(datetime(2026, 5, 25, 9, 30))
+    w.tick()
+    assert _sell_rows(broker)[0]["status"] == "settled"
+    a = broker.get_account()
+    assert a.unsettled_cash == 0.0
+    assert a.settled_cash == pytest.approx(a.cash)
+    assert broker.verify_cash_invariant()
+
+
+def test_unsettled_proceeds_can_buy_the_same_day(tmp_path, price_feed) -> None:
+    clock = ReplayClock(start_at=datetime(2026, 5, 15, 10, 0))
+    broker = _cash_broker(tmp_path, price_feed, clock,
+                          calendar=_fixture_calendar(tmp_path))
+    # Spend almost all cash on RELIANCE, a week before the sale.
+    clock.set(datetime(2026, 5, 15, 10, 0))
+    broker.buy("RELIANCE", 390)  # ₹975,000 plus fees
+    clock.set(datetime(2026, 5, 22, 11, 0))
+    broker.settle_due()
+    cash_before_sale = _cash(broker)
+    assert cash_before_sale < 30_000
+
+    broker.sell("RELIANCE", 100)
+    credited = _cash(broker) - cash_before_sale
+    # A ₹200,000 buy is only possible with the unsettled proceeds.
+    order = broker.buy("TCS", 50)
+    assert order.filled_qty == 50
+    a = broker.get_account()
+    assert a.unsettled_cash == pytest.approx(credited)
+    # The proceeds were spent: nothing is withdrawable.
+    assert a.cash < a.unsettled_cash
+    assert a.settled_cash == 0.0
+    assert broker.verify_cash_invariant()
+
+
+def test_intraday_sell_has_no_unsettled_cash(tmp_path, price_feed) -> None:
+    clock = ReplayClock(start_at=datetime(2026, 5, 22, 10, 0))
+    broker = _cash_broker(tmp_path, price_feed, clock,
+                          calendar=_fixture_calendar(tmp_path))
+    broker.buy("RELIANCE", 10, product_type=ProductType.INTRADAY)
+    broker.sell("RELIANCE", 10, product_type=ProductType.INTRADAY)
+    a = broker.get_account()
+    assert a.unsettled_cash == 0.0
+    assert a.settled_cash == pytest.approx(a.cash)
+    assert broker.verify_cash_invariant()
+
+
+def test_t_plus_0_sell_has_no_unsettled_cash(tmp_path, price_feed) -> None:
+    clock = ReplayClock(start_at=datetime(2026, 5, 22, 10, 0))
+    broker = _cash_broker(tmp_path, price_feed, clock,
+                          calendar=_fixture_calendar(tmp_path),
+                          mode=SettlementMode.T_PLUS_0)
+    broker.buy("RELIANCE", 10)
+    broker.sell("RELIANCE", 10)
+    a = broker.get_account()
+    assert a.unsettled_cash == 0.0
+    assert a.settled_cash == pytest.approx(a.cash)
+    assert broker.verify_cash_invariant()
+
+
+def test_reset_clears_unsettled_cash(tmp_path, price_feed) -> None:
+    from datetime import date
+
+    clock = ReplayClock(start_at=datetime(2026, 5, 15, 10, 0))
+    broker = _cash_broker(tmp_path, price_feed, clock,
+                          calendar=_fixture_calendar(tmp_path))
+    _sell_after_settled_buy(broker, clock, date(2026, 5, 22))
+    assert broker.get_account().unsettled_cash > 0
+    broker.reset(initial_capital=500_000)
+    a = broker.get_account()
+    assert a.unsettled_cash == 0.0
+    assert a.settled_cash == pytest.approx(500_000)
+    assert broker.verify_cash_invariant()
+
+
+def test_partially_filled_limit_sell_counts_every_slice(
+    tmp_path, price_feed,
+) -> None:
+    from papertrade_india import OrderType
+
+    clock = ReplayClock(start_at=datetime(2026, 5, 15, 10, 0))
+    broker = _cash_broker(tmp_path, price_feed, clock, partial=True,
+                          calendar=_fixture_calendar(tmp_path))
+    broker.buy("RELIANCE", 20)
+    clock.set(datetime(2026, 5, 22, 11, 0))
+    broker.settle_due()
+    before = _cash(broker)
+    order = broker.sell("RELIANCE", 20, order_type=OrderType.LIMIT,
+                        limit_price=2500.0)
+    w = LimitOrderWatcher(broker, interval_seconds=999,
+                          auto_square_off_intraday=False)
+    for _ in range(20):  # half of what is left per tick
+        if broker.get_order(order.id).filled_qty >= 20:
+            break
+        w.tick()
+    assert broker.get_order(order.id).filled_qty == 20
+    assert len(_sell_rows(broker)) >= 2  # one row per filled slice
+    a = broker.get_account()
+    assert a.unsettled_cash == pytest.approx(a.cash - before)
+    assert broker.verify_cash_invariant()

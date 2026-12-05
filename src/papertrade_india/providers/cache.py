@@ -11,11 +11,16 @@ Two layers:
 
 Both deliberately live outside the broker so they can be shared,
 swapped, or replaced (e.g. with Redis) without touching broker code.
+
+Both read the time from ``time_source``, a callable returning epoch
+seconds (default :func:`time.time`). A replay passes its own clock so
+cache entries age in simulated time rather than wall time.
 """
 
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from datetime import datetime
 from threading import RLock
 
@@ -43,11 +48,20 @@ class InMemoryShortCache:
     upstream when the broker iterates positions in a single tick.
     Thread-safe via ``RLock`` because the limit-order watcher touches
     it from a background thread.
+
+    ``time_source`` returns the current time in epoch seconds; it stamps
+    and ages every entry (default :func:`time.time`).
     """
 
-    def __init__(self, ttl_seconds: float = 5.0) -> None:
+    def __init__(
+        self,
+        ttl_seconds: float = 5.0,
+        *,
+        time_source: Callable[[], float] = time.time,
+    ) -> None:
         self._ttl = float(ttl_seconds)
-        # symbol -> (price, wall_time, is_real_time)
+        self._time = time_source
+        # symbol -> (price, time_source() at put, is_real_time)
         self._data: dict[str, tuple[float, float, bool]] = {}
         self._lock = RLock()
 
@@ -58,13 +72,16 @@ class InMemoryShortCache:
     def get(
         self, symbol: str, exchange: str | None = None,
     ) -> tuple[float, float, bool] | None:
-        """Return ``(price, wall_t, is_real_time)`` if fresh, else ``None``."""
+        """Return ``(price, t, is_real_time)`` if fresh, else ``None``.
+
+        ``t`` is the ``time_source`` reading taken when the entry was put.
+        """
         with self._lock:
             entry = self._data.get(_key(symbol, exchange))
             if entry is None:
                 return None
             price, t, is_real_time = entry
-            if (time.time() - t) >= self._ttl:
+            if (self._time() - t) >= self._ttl:
                 return None
             return price, t, is_real_time
 
@@ -82,7 +99,7 @@ class InMemoryShortCache:
         broker's ``enforce_real_time`` guard).
         """
         with self._lock:
-            self._data[_key(symbol, exchange)] = (price, time.time(), is_real_time)
+            self._data[_key(symbol, exchange)] = (price, self._time(), is_real_time)
 
     def clear(self) -> None:
         """Drop everything (test helper)."""
@@ -98,12 +115,25 @@ class CachedLastKnownProvider(MarketDataProvider):
     :attr:`MarketQuote.is_real_time` to detect the staleness path
     (``False`` for cache hits) and the ``enforce_fresh_prices`` mode
     rejects fills served from here.
+
+    ``time_source`` returns the current time in epoch seconds; entries are
+    stamped from it as naive local datetimes and aged against it
+    (default :func:`time.time`, which matches ``datetime.now()``).
     """
 
-    def __init__(self, ttl_seconds: int = 60 * 60) -> None:
+    def __init__(
+        self,
+        ttl_seconds: int = 60 * 60,
+        *,
+        time_source: Callable[[], float] = time.time,
+    ) -> None:
         self._ttl = int(ttl_seconds)
+        self._time = time_source
         self._cache: dict[str, tuple[float, datetime]] = {}
         self._lock = RLock()
+
+    def _now(self) -> datetime:
+        return datetime.fromtimestamp(self._time())
 
     @property
     def info(self) -> ProviderInfo:
@@ -131,7 +161,7 @@ class CachedLastKnownProvider(MarketDataProvider):
     ) -> None:
         """Record a fresh observation (scoped to ``exchange`` when given)."""
         with self._lock:
-            self._cache[_key(symbol, exchange)] = (float(price), datetime.now())
+            self._cache[_key(symbol, exchange)] = (float(price), self._now())
 
     def get_price(
         self, symbol: str, exchange: str | None = None,
@@ -148,7 +178,7 @@ class CachedLastKnownProvider(MarketDataProvider):
             if entry is None:
                 return None
             price, fetched_at = entry
-            if (datetime.now() - fetched_at).total_seconds() > self._ttl:
+            if (self._now() - fetched_at).total_seconds() > self._ttl:
                 return None
             return price, fetched_at
 

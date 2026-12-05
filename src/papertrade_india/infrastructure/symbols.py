@@ -13,13 +13,22 @@ exchange, lot size, ISIN, and a delisting timestamp. Two modes:
 
 The master is account-scope-free — symbols are global to a database
 file. A sample seed CSV ships in ``data/nse_universe_sample.csv`` with
-~30 of the largest Indian companies.
+~30 of the largest Indian companies; it is not an exchange master.
+
+Official lot and tick sizes come from the exchange instrument master:
+:meth:`SymbolMaster.sync` merges plain :class:`SymbolRecord` rows, and
+``papertrade_india.providers.upstox_instruments.sync_symbols_from_upstox``
+(or ``papertrade-india sync-symbols``) feeds it the Upstox NSE or BSE
+file. The sync lives in ``providers/`` because this layer must not
+depend on a data source.
 """
 
 from __future__ import annotations
 
 import csv
+import math
 import sqlite3
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -59,6 +68,38 @@ class SymbolEntry:
     # defaults" (broker-wide ₹0.05 tick, ±20% band by default).
     tick_size: float | None = None
     daily_band_pct: float | None = None
+
+
+@dataclass(frozen=True)
+class SymbolRecord:
+    """One listing from an exchange instrument master, as plain data.
+
+    Input to :meth:`SymbolMaster.sync`. ``None`` means "the source did
+    not supply this field": the sync keeps whatever is already stored.
+    ``tick_size`` is in rupees.
+    """
+
+    symbol: str
+    name: str | None = None
+    isin: str | None = None
+    lot_size: int | None = None
+    tick_size: float | None = None
+
+
+@dataclass(frozen=True)
+class SymbolSyncResult:
+    """Row counts from :meth:`SymbolMaster.sync`.
+
+    ``skipped`` counts records that could not be used: a blank symbol, a
+    repeat of a symbol already seen in the same sync, or a symbol new to
+    the master whose record has no valid lot size.
+    """
+
+    exchange: Exchange
+    added: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    skipped: int = 0
 
 
 class SymbolMaster:
@@ -211,12 +252,20 @@ class SymbolMaster:
         conn: sqlite3.Connection,
         csv_path: Path,
         exchange: Exchange,
+        *,
+        overwrite: bool = True,
     ) -> int:
-        """Bulk-upsert from a CSV with columns:
+        """Bulk-load from a CSV with columns:
         ``symbol[, name, isin, lot_size, tick_size, daily_band_pct]``.
 
-        Returns the count of rows upserted. Missing columns fall back
+        Returns the count of rows written. Missing columns fall back
         to defaults (lot=1, tick/band=NULL → broker config).
+
+        ``overwrite=True`` (the default) upserts every row, which also
+        clears a delisting. ``overwrite=False`` only adds symbols the
+        master does not have yet and leaves existing rows untouched, so a
+        sample file cannot undo official data loaded by a sync or a
+        delisting recorded later.
         """
         n = 0
         with open(csv_path, newline="") as f:
@@ -228,6 +277,8 @@ class SymbolMaster:
             for row in reader:
                 sym = normalize_symbol(row.get("symbol") or "")
                 if not sym:
+                    continue
+                if not overwrite and self.get(conn, sym, exchange) is not None:
                     continue
                 self.upsert(
                     conn,
@@ -243,6 +294,95 @@ class SymbolMaster:
                 )
                 n += 1
         return n
+
+    def sync(
+        self,
+        conn: sqlite3.Connection,
+        exchange: Exchange,
+        records: Iterable[SymbolRecord],
+    ) -> SymbolSyncResult:
+        """Merge exchange instrument-master listings into the master.
+
+        Call inside one open write transaction (the broker's
+        ``persistence.transaction()``); nothing here commits, so a failure
+        part-way leaves the master as it was.
+
+        Per record, for ``(symbol, exchange)``:
+
+        - **New symbol**: inserted with the supplied name, ISIN, lot and
+          tick. A record without a valid lot size is skipped rather than
+          inserted with an invented lot of one.
+        - **Known symbol**: each supplied field replaces the stored one;
+          a field the record does not supply (``None``) keeps the stored
+          value. ``delisted_at``, ``added_at`` and ``daily_band_pct`` are
+          never touched, so a delisted symbol stays delisted.
+        - A row whose merged values equal the stored ones is not written
+          and counts as unchanged, so running the same sync twice changes
+          nothing.
+
+        Symbols are normalized with :func:`normalize_symbol`; a lot below
+        one, a non-integer lot, or a non-positive tick counts as not
+        supplied. Symbols absent from ``records`` are left alone (the sync
+        never delists).
+        """
+        existing = {
+            r["symbol"]: r
+            for r in conn.execute(
+                "SELECT symbol, name, isin, lot_size, tick_size "
+                "FROM symbols WHERE exchange = ?",
+                (exchange.value,),
+            ).fetchall()
+        }
+        now = datetime.now(IST).isoformat()
+        seen: set[str] = set()
+        added = updated = unchanged = skipped = 0
+        for rec in records:
+            sym = normalize_symbol(rec.symbol or "")
+            if not sym or sym in seen:
+                skipped += 1
+                continue
+            seen.add(sym)
+            name = _clean_text(rec.name)
+            isin = _clean_text(rec.isin)
+            lot = _valid_lot(rec.lot_size)
+            tick = _valid_tick(rec.tick_size)
+            row = existing.get(sym)
+            if row is None:
+                if lot is None:
+                    skipped += 1
+                    continue
+                conn.execute(
+                    "INSERT INTO symbols (symbol, exchange, name, isin, "
+                    "lot_size, delisted_at, added_at, tick_size, "
+                    "daily_band_pct) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, NULL)",
+                    (sym, exchange.value, name, isin, lot, now, tick),
+                )
+                added += 1
+                continue
+            merged = (
+                name if name is not None else row["name"],
+                isin if isin is not None else row["isin"],
+                lot if lot is not None else row["lot_size"],
+                tick if tick is not None else row["tick_size"],
+            )
+            if (
+                merged[0] == row["name"]
+                and merged[1] == row["isin"]
+                and merged[2] == row["lot_size"]
+                and _same_tick(merged[3], row["tick_size"])
+            ):
+                unchanged += 1
+                continue
+            conn.execute(
+                "UPDATE symbols SET name = ?, isin = ?, lot_size = ?, "
+                "tick_size = ? WHERE symbol = ? AND exchange = ?",
+                (*merged, sym, exchange.value),
+            )
+            updated += 1
+        return SymbolSyncResult(
+            exchange=exchange, added=added, updated=updated,
+            unchanged=unchanged, skipped=skipped,
+        )
 
     # ── Validation hook used by the broker ─────────────────────────────
 
@@ -278,6 +418,40 @@ def normalize_symbol(symbol: str) -> str:
     unknown (lenient-mode tradeable) symbol when ``XYZ`` is delisted.
     """
     return symbol.strip().upper()
+
+
+def _clean_text(s: str | None) -> str | None:
+    """A stripped, non-empty string, else ``None`` (= not supplied)."""
+    if not isinstance(s, str):
+        return None
+    return s.strip() or None
+
+
+def _valid_lot(lot: object) -> int | None:
+    """A whole lot size of at least one, else ``None`` (= not supplied)."""
+    if isinstance(lot, bool):
+        return None
+    if isinstance(lot, int):
+        return lot if lot >= 1 else None
+    if isinstance(lot, float) and lot.is_integer() and lot >= 1:
+        return int(lot)
+    return None
+
+
+def _valid_tick(tick: object) -> float | None:
+    """A positive finite tick in rupees, else ``None`` (= not supplied)."""
+    if isinstance(tick, bool) or not isinstance(tick, (int, float)):
+        return None
+    tick = float(tick)
+    if not math.isfinite(tick) or tick <= 0:
+        return None
+    return tick
+
+
+def _same_tick(a: float | None, b: float | None) -> bool:
+    if a is None or b is None:
+        return a is b
+    return abs(a - b) <= 1e-9
 
 
 def _parse_optional_float(s: str | None) -> float | None:

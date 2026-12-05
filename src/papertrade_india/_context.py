@@ -43,9 +43,12 @@ class BrokerContext:
 
     Mutability rule
     ---------------
-    Treat every field except ``pending_events`` as read-only. The list is
-    appended to during a transaction (via :meth:`emit`) and drained after
-    the transaction commits (via :meth:`drain_pending_events`).
+    Treat every field except ``pending_events`` and
+    ``intraday_lots_memo`` as read-only. The list is appended to during
+    a transaction (via :meth:`emit`) and drained after the transaction
+    commits (via :meth:`drain_pending_events`). The memo is owned by
+    :func:`orders.state._intraday_lots`, which replaces whole entries
+    only; nothing else reads or writes it.
     """
 
     account_id: str
@@ -79,6 +82,21 @@ class BrokerContext:
     enforce_real_time: bool = False
 
     pending_events: list[BrokerEvent] = field(default_factory=list)
+
+    # In-memory memo of the intraday-lot replay, per symbol filter
+    # (``None`` = account-wide): ``{symbol: (key, lots)}``. One per
+    # context, so per broker object and never shared between brokers on
+    # the same database. See :func:`orders.state._intraday_lots`.
+    intraday_lots_memo: dict = field(default_factory=dict, repr=False,
+                                     compare=False)
+
+    def __post_init__(self) -> None:
+        # Settlement dates follow the broker's exchange calendar (its
+        # holidays, its venue). An engine that already has a calendar
+        # keeps it.
+        settlement = self.settlement
+        if getattr(settlement, "calendar", False) is None:
+            settlement.set_calendar(self.calendar)
 
     # ── Helpers used by subsystems ────────────────────────────────────
 
