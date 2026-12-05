@@ -395,14 +395,16 @@ class LimitOrderWatcher(threading.Thread):
             if quote is None or order.limit_price is None:
                 continue
             price = quote.price
-            should_fill = (
-                (order.side == OrderSide.BUY and price <= order.limit_price)
-                or (order.side == OrderSide.SELL and price >= order.limit_price)
+            # The same price rule the queue levels are matched by, so a
+            # last price that differs from the limit only by float noise
+            # counts as at the limit for both the cross and the queue.
+            at_limit = same_price(price, order.limit_price)
+            should_fill = at_limit or (
+                (order.side == OrderSide.BUY and price < order.limit_price)
+                or (order.side == OrderSide.SELL and price > order.limit_price)
             )
             if not should_fill:
                 continue
-            # The same price rule the queue levels are matched by.
-            at_limit = same_price(price, order.limit_price)
             if (
                 queue_gate and at_limit
                 and not _book.limit_queue_allows_fill(ctx, order, quote)

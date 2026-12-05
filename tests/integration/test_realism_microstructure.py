@@ -837,7 +837,9 @@ def _venue_broker(tmp_path, venue: str, stub, **kwargs) -> IndiaPaperBroker:
                              short_cache_ttl_seconds=0),
         enforce_market_hours=False,
         order_book_config=OrderBookConfig(enabled=False),
-        settlement_config=SettlementConfig(mode=SettlementMode.T_PLUS_0),
+        settlement_config=kwargs.pop(
+            "settlement_config", SettlementConfig(mode=SettlementMode.T_PLUS_0),
+        ),
         latency_config=LatencyConfig(submit_ms_mean=0.0),
         rejection_config=RejectionConfig(rate=0.0),
         partial_fill_config=PartialFillConfig(enabled=False),
@@ -1033,6 +1035,45 @@ class TestOddLotExit:
         assert broker.sell(sym, 2500).filled_qty == 2500
         assert broker.sell(sym, 7).filled_qty == 7
         assert broker.get_position(sym) is None
+
+    def test_all_open_intraday_shares_sell_beside_a_delivery_holding(
+        self, tmp_path, stub_provider,
+    ) -> None:
+        from papertrade_india import ProductType
+
+        sym, _ = _SYNC_SYMBOL["NSE"]
+        stub_provider.set(sym, 50.0)
+        broker = _venue_broker(
+            tmp_path, "NSE", stub_provider,
+            settlement_config=SettlementConfig(mode=SettlementMode.T_PLUS_1),
+        )
+        broker.buy(sym, 7)                                      # delivery
+        broker.buy(sym, 3, product_type=ProductType.INTRADAY)
+        _sync(broker, "NSE")                                    # lot 2500
+
+        # 3 is neither the whole holding of 10 nor a lot multiple, but it
+        # is everything an intraday sell may take.
+        order = broker.sell(sym, 3, product_type=ProductType.INTRADAY)
+        assert order.filled_qty == 3
+        assert broker.get_position(sym).qty == 7
+
+    def test_part_of_the_intraday_shares_is_refused_with_their_count(
+        self, tmp_path, stub_provider,
+    ) -> None:
+        from papertrade_india import ProductType
+
+        sym, _ = _SYNC_SYMBOL["NSE"]
+        stub_provider.set(sym, 50.0)
+        broker = _venue_broker(
+            tmp_path, "NSE", stub_provider,
+            settlement_config=SettlementConfig(mode=SettlementMode.T_PLUS_1),
+        )
+        broker.buy(sym, 7)
+        broker.buy(sym, 3, product_type=ProductType.INTRADAY)
+        _sync(broker, "NSE")
+
+        with pytest.raises(LotSizeViolation, match="whole holding of 3"):
+            broker.sell(sym, 2, product_type=ProductType.INTRADAY)
 
     def test_buys_keep_the_lot_rule(self, tmp_path, stub_provider) -> None:
         broker, sym = self._odd_holding(tmp_path, stub_provider)

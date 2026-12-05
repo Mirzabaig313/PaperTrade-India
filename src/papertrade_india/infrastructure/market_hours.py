@@ -218,6 +218,7 @@ class NSECalendar:
         """
         self._holidays.clear()
         self._covered_years.clear()
+        self._warned_years.clear()
         self._load_holidays()
 
     # ── Queries ────────────────────────────────────────────────────────

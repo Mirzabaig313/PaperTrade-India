@@ -327,6 +327,22 @@ class TestQueueWorkOff:
         sim.observe_tick("X", 99.95, 70)
         assert _pos(sim) == 70
 
+    def test_a_volume_that_falls_every_tick_still_finishes(self) -> None:
+        sim = _joined()
+        seen = []
+        for i in range(6):
+            sim.observe_tick("X", 99.95, 5_000 - i - 1)
+            seen.append(_pos(sim))
+        # The first tick after the join only rebases; each fall after it
+        # takes the fallback step (a quarter of the 100 at join).
+        assert seen[:5] == [100, 75, 50, 25, 0]
+
+    def test_two_servers_alternating_volumes_still_finish(self) -> None:
+        sim = _joined()
+        for i in range(12):
+            sim.observe_tick("X", 99.95, 4_990 if i % 2 else 5_000)
+        assert _pos(sim) == 0
+
     def test_first_volume_seen_is_only_a_baseline(self) -> None:
         sim = _joined(volume=None)
         sim.observe_tick("X", 99.95, 5_000)

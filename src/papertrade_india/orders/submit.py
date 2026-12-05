@@ -202,7 +202,7 @@ def _validate_and_dispatch(
 
     # ── 5. Microstructure ─────────────────────────────────────────────
     _microstructure_check(ctx, symbol, side, qty, limit_price, stop_price,
-                          target_price)
+                          target_price, product_type)
 
     # ── 6. Risk ───────────────────────────────────────────────────────
     risk_price = _submission_risk_price(ctx, symbol, side, order_type,
@@ -476,11 +476,14 @@ def _microstructure_check(
     limit_price: float | None,
     stop_price: float | None,
     target_price: float | None,
+    product_type: ProductType = ProductType.DELIVERY,
 ) -> None:
     """Tick, lot and band checks on the submitted order.
 
     Lot rule for a SELL of shares the account holds: selling the entire
-    current holding is accepted even when it is not a lot multiple (the
+    current holding, or everything the sell's product may take right now
+    (for example all the open INTRADAY shares while DELIVERY shares are
+    also held), is accepted even when it is not a lot multiple (the
     odd-lot exit), and an unknown lot never refuses it
     (``missing_lot_size="reject"`` applies to buys and to sells with
     nothing held). A part of a holding must still be a lot multiple.
@@ -503,7 +506,19 @@ def _microstructure_check(
         if side == OrderSide.SELL:
             with ctx.persistence.read() as conn:
                 held = _state.symbol_position_qty(ctx, conn, symbol)
-            holding = held if held > _QTY_EPSILON else None
+                own = (
+                    _state.sellable_qty(ctx, conn, symbol, product_type)
+                    if held > _QTY_EPSILON else 0.0
+                )
+            if held > _QTY_EPSILON:
+                # Whichever exit this sell matches; otherwise the hint
+                # names what this product can sell.
+                if abs(qty - held) <= _QTY_EPSILON:
+                    holding = held
+                elif own > _QTY_EPSILON:
+                    holding = own
+                else:
+                    holding = held
         if cfg.missing_lot_size == MISSING_LOT_REJECT and holding is None:
             # The symbols table always holds a lot for a row it has, so
             # "no lot on record" means the symbol is not in the master.

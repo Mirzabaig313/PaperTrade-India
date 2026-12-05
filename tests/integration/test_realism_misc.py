@@ -453,6 +453,15 @@ class TestLimitQueue:
         assert w.tick() == 1
         assert _status(broker, order) == "filled"
 
+    def test_last_price_off_the_limit_by_float_noise_counts_as_at_it(
+        self, tmp_path,
+    ) -> None:
+        broker, quotes, order, w = _resting_buy(tmp_path, enabled=False)
+        quotes["RELIANCE"] = _quote(_LIMIT + 1e-9, bid=2499.90, ask=_LIMIT,
+                                    volume=10_000)
+        assert w.tick() == 1
+        assert _status(broker, order) == "filled"
+
     def test_unknown_queue_after_a_restart_joins_at_the_back(
         self, tmp_path,
     ) -> None:

@@ -542,8 +542,12 @@ class OrderBookSimulator:
                 if through:
                     self._queue[key] = 0
                 elif at_price:
+                    # Volume that did not rise (equal, or lower after a
+                    # counter restart or a feed alternating between
+                    # servers) takes the fallback step, so no feed can
+                    # hold an order at its price forever.
                     stalled = volume is None or (
-                        base is not None and volume == base and not first
+                        base is not None and volume <= base and not first
                     )
                     if stalled:
                         seed = self._queue_seed.get(key, self._queue[key])

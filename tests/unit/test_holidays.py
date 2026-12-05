@@ -179,6 +179,23 @@ def test_placeholder_year_is_not_covered_and_warns_once(
     assert "2028" in messages[1]
 
 
+def test_reload_lets_an_incomplete_year_warn_again(
+    tmp_path: Path, caplog,  # noqa: ANN001
+) -> None:
+    import logging
+
+    _write_year(
+        tmp_path, "nse_holidays_2027.json", 2027, [date(2027, 1, 26)],
+        complete=False,
+    )
+    cal = NSECalendar(holidays_dir=tmp_path)
+    with caplog.at_level(logging.WARNING, logger="papertrade_india"):
+        cal.is_trading_day(date(2027, 3, 2))
+        cal.reload()
+        cal.is_trading_day(date(2027, 3, 2))
+    assert len([r for r in caplog.records if "2027" in r.getMessage()]) == 2
+
+
 def test_live_provider_dates_cover_their_year(tmp_path: Path, caplog) -> None:  # noqa: ANN001
     import logging
 
