@@ -37,6 +37,7 @@ from .domain.exceptions import (
     IntradayCutoffError,
     InvalidOrderError,
     KillSwitchActive,
+    LotSizeUnknown,
     LotSizeViolation,
     MarginNotSupported,
     MarketClosedError,
@@ -257,6 +258,7 @@ __all__ = [
     "OrderRejectedAtFill",
     # Configuration
     "load_env",
+    "LotSizeUnknown",
 ]
 
 __version__ = "0.2.0"

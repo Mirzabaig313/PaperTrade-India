@@ -20,7 +20,13 @@ from ..domain.exceptions import (
     RandomBrokerRejection,
 )
 from ..domain.models import Order, OrderSide, OrderType, ProductType
-from ..domain.rules.tick_lot_band import validate_band, validate_lot, validate_tick
+from ..domain.rules.tick_lot_band import (
+    MISSING_LOT_REJECT,
+    require_known_lot,
+    validate_band,
+    validate_lot,
+    validate_tick,
+)
 from ..infrastructure import idempotency as _idempotency
 from ..infrastructure.market_hours import SessionPhase
 from ..infrastructure.symbols import normalize_symbol
@@ -65,7 +71,9 @@ def submit_order(
     3. Idempotency replay (fast path; the authoritative check is 9)
     4. Symbol master validation
     5. Microstructure (tick / lot / band on explicit prices; the
-       execution price is band-checked again on the fill path)
+       execution price is band-checked again on the fill path). A sell
+       of the account's entire holding passes the lot rule even when it
+       is not a lot multiple (see :func:`_microstructure_check`)
     6. Risk engine, valuing a buy at the highest price it may be known
        to fill at (see :func:`_submission_risk_price`); buys are checked
        again at their fill price
@@ -193,7 +201,8 @@ def _validate_and_dispatch(
         ctx.symbol_master.validate(conn, symbol, ctx.default_exchange)
 
     # ── 5. Microstructure ─────────────────────────────────────────────
-    _microstructure_check(ctx, symbol, qty, limit_price, stop_price, target_price)
+    _microstructure_check(ctx, symbol, side, qty, limit_price, stop_price,
+                          target_price)
 
     # ── 6. Risk ───────────────────────────────────────────────────────
     risk_price = _submission_risk_price(ctx, symbol, side, order_type,
@@ -462,11 +471,22 @@ def _emit_risk_rejection(
 def _microstructure_check(
     ctx: BrokerContext,
     symbol: str,
+    side: OrderSide,
     qty: float,
     limit_price: float | None,
     stop_price: float | None,
     target_price: float | None,
 ) -> None:
+    """Tick, lot and band checks on the submitted order.
+
+    Lot rule for a SELL of shares the account holds: selling the entire
+    current holding is accepted even when it is not a lot multiple (the
+    odd-lot exit), and an unknown lot never refuses it
+    (``missing_lot_size="reject"`` applies to buys and to sells with
+    nothing held). A part of a holding must still be a lot multiple.
+    Buys are unchanged. Bracket exit legs and the intraday square-off
+    are written without this check, so they are never lot-refused.
+    """
     cfg = ctx.microstructure_config
     tick, lot, band_pct = symbol_microstructure(ctx, symbol)
 
@@ -479,7 +499,18 @@ def _microstructure_check(
             validate_tick(p, tick, label)
 
     if cfg.enforce_lot_size:
-        validate_lot(qty, lot)
+        holding: float | None = None
+        if side == OrderSide.SELL:
+            with ctx.persistence.read() as conn:
+                held = _state.symbol_position_qty(ctx, conn, symbol)
+            holding = held if held > _QTY_EPSILON else None
+        if cfg.missing_lot_size == MISSING_LOT_REJECT and holding is None:
+            # The symbols table always holds a lot for a row it has, so
+            # "no lot on record" means the symbol is not in the master.
+            with ctx.persistence.read() as conn:
+                entry = ctx.symbol_master.get(conn, symbol, ctx.default_exchange)
+            require_known_lot(symbol, ctx.default_exchange.value, entry is not None)
+        validate_lot(qty, lot, holding=holding)
 
     # Explicit prices only; the execution price of every fill is checked
     # against the same band on the fill path (book_helpers).

@@ -274,12 +274,18 @@ def test_twelvedata_history_empty_range_is_empty(
 def test_twelvedata_empty_range_sent_as_http_400_is_empty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The same payload delivered with an HTTP 400 status reads the same way.
+    # What the service actually answers for a valid symbol over a weekend
+    # (checked live with the public demo key): HTTP 400 and this body.
     import io
     from datetime import date
     from urllib.error import HTTPError
 
-    body = json.dumps({"status": "error", "code": 400, "message": _TD_EMPTY_RANGE})
+    body = json.dumps({
+        "code": 400,
+        "message": _TD_EMPTY_RANGE,
+        "status": "error",
+        "meta": {"symbol": "AAPL", "interval": "1day", "exchange": ""},
+    })
 
     def _open(*_a: object, **_kw: object) -> _FakeResponse:
         raise HTTPError("u", 400, "Bad Request", {}, io.BytesIO(body.encode()))  # type: ignore[arg-type]

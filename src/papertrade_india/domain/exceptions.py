@@ -154,8 +154,20 @@ class LotSizeViolation(RiskViolation):
     """Order qty isn't a multiple of the symbol's lot size.
 
     For cash equities this is almost always 1 (single-share orders are
-    legal). It matters for F&O contracts (out of scope) and the rare
-    cash-equity that trades in lots (e.g., some delisted scrips).
+    legal). It matters for SME-segment shares, which trade in large
+    fixed lots, for a few other cash scrips, and for F&O contracts
+    (out of scope).
+    """
+
+
+class LotSizeUnknown(LotSizeViolation):
+    """The symbol has no lot size on record and the broker is set to
+    refuse such orders (``MicrostructureConfig(missing_lot_size="reject")``).
+
+    Load official lot sizes with ``papertrade-india sync-symbols`` (or
+    :func:`papertrade_india.providers.upstox_instruments.sync_symbols_from_upstox`),
+    or register the symbol with ``SymbolMaster.upsert``. A subclass of
+    :class:`LotSizeViolation`, so existing handlers still catch it.
     """
 
 

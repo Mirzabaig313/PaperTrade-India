@@ -47,6 +47,8 @@ from ..infrastructure.market_hours import IST, NSE_OPEN
 from ..infrastructure.symbols import normalize_symbol
 
 if TYPE_CHECKING:  # pragma: no cover
+    from collections.abc import Iterable
+
     from .._context import BrokerContext
 
 logger = logging.getLogger(__name__)
@@ -527,7 +529,82 @@ def _intraday_lots(
 ) -> dict[str, list[list]]:
     """Open intraday lots per symbol, oldest first, as ``[session, qty]``.
 
-    Replays ``trades`` and this account's splits and bonuses
+    :func:`_replay_intraday_lots`, memoised in memory on the broker
+    context (``ctx.intraday_lots_memo``, so per broker object: another
+    broker on the same database keeps its own memo and never trusts
+    this one). The watcher reads the account-wide lots on every tick,
+    and nearly always nothing they depend on has changed since.
+
+    Key (:func:`_intraday_lots_key`, read on ``conn`` before the
+    replay): database path, account id, ``symbol`` filter, settlement
+    mode, the account's highest ``trades`` rowid, and its highest
+    ``events`` rowid among ``corporate_action`` and ``account_reset``.
+    Within one reset epoch the account's trades are only ever added,
+    each with a higher rowid; a split or bonus applied to the account,
+    and a reset (which deletes the trades, whose rowids may then be
+    reused), each add an event. So an unchanged key means an unchanged
+    replay. The lots carry the session of their own trade, not the
+    current one, so the key needs no session date: the carried-over
+    filter is applied by the callers after this.
+
+    Inside a write transaction (``conn.in_transaction``) the memo is
+    bypassed both ways: the replay runs on ``conn`` and sees what the
+    transaction already wrote, and nothing is stored, since a rolled
+    back trade frees its rowid for a different trade. ``reset()``
+    needs no hook: its ``account_reset`` event moves the key.
+
+    Returns a copy; changing it never changes the memo.
+    """
+    if conn.in_transaction:
+        return _replay_intraday_lots(ctx, conn, symbol)
+    key = _intraday_lots_key(ctx, conn, symbol)
+    hit = ctx.intraday_lots_memo.get(symbol)
+    if hit is not None and hit[0] == key:
+        return _copy_lots(hit[1])
+    lots = _replay_intraday_lots(ctx, conn, symbol)
+    # One assignment: the watcher thread shares this context.
+    ctx.intraday_lots_memo[symbol] = (key, _copy_lots(lots))
+    return lots
+
+
+def _intraday_lots_key(
+    ctx: BrokerContext,
+    conn: sqlite3.Connection,
+    symbol: str | None,
+) -> tuple:
+    """The memo key of :func:`_intraday_lots`, read on ``conn``.
+
+    Both reads are index searches: trades through the covering
+    ``(account_id, executed_at)`` index; events through the
+    ``(event_type, recorded_at)`` index (the unary ``+`` keeps the
+    planner off the account index, which would visit every event of
+    the account instead of only the corporate-action and reset ones).
+    """
+    row = conn.execute(
+        "SELECT (SELECT MAX(rowid) FROM trades WHERE account_id = ?), "
+        "(SELECT MAX(rowid) FROM events WHERE +account_id = ? "
+        "AND event_type IN ('corporate_action', 'account_reset'))",
+        (ctx.account_id, ctx.account_id),
+    ).fetchone()
+    return (ctx.persistence.db_path, ctx.account_id, symbol,
+            ctx.settlement.mode, row[0], row[1])
+
+
+def _copy_lots(lots: dict[str, list[list]]) -> dict[str, list[list]]:
+    """A copy of ``lots`` sharing no mutable list with it."""
+    return {sym: [list(lot) for lot in sym_lots]
+            for sym, sym_lots in lots.items()}
+
+
+def _replay_intraday_lots(
+    ctx: BrokerContext,
+    conn: sqlite3.Connection,
+    symbol: str | None = None,
+) -> dict[str, list[list]]:
+    """Open intraday lots per symbol, oldest first, as ``[session, qty]``.
+
+    The uncached replay behind :func:`_intraday_lots`. Replays
+    ``trades`` and this account's splits and bonuses
     (:func:`_share_ratio_actions`) together in time order. An INTRADAY
     buy opens a lot tagged with the trading session it executed in
     (:meth:`NSECalendar.session_date_for`); a sale that counts closes
@@ -1228,6 +1305,15 @@ def reject_at_fill(
 # ── Order lifecycle transitions ───────────────────────────────────────
 
 
+def _release_queues(ctx: BrokerContext, symbols: Iterable[str]) -> None:
+    """Drop the book-queue levels of ``symbols`` that no open limit
+    rests at any more; call after the commit that ended an order (see
+    :func:`orders.book_helpers.release_limit_queues`)."""
+    from .book_helpers import release_limit_queues  # noqa: PLC0415
+
+    release_limit_queues(ctx, symbols)
+
+
 def cancel(ctx: BrokerContext, order_id: str) -> bool:
     """Cancel a pending or partially-filled order. Race-safe.
 
@@ -1235,6 +1321,10 @@ def cancel(ctx: BrokerContext, order_id: str) -> bool:
     the children are cancelled in the same transaction. If the cancelled
     order *is* a child, we leave the sibling alone — only OCO-on-fill
     cancels siblings.
+
+    After the commit, the in-memory book queue of a level no open limit
+    rests at any more is dropped
+    (:func:`orders.book_helpers.release_limit_queues`).
     """
     with ctx.persistence.transaction() as conn:
         cur = conn.execute(
@@ -1250,7 +1340,12 @@ def cancel(ctx: BrokerContext, order_id: str) -> bool:
             ),
         )
         cancelled = cur.rowcount == 1
+        symbol = None
         if cancelled:
+            symbol = conn.execute(
+                "SELECT symbol FROM orders WHERE id = ? AND account_id = ?",
+                (order_id, ctx.account_id),
+            ).fetchone()["symbol"]
             child_cur = conn.execute(
                 "UPDATE orders SET status = ?, cancelled_at = ?, "
                 "rejection_reason = 'parent cancelled' "
@@ -1274,6 +1369,7 @@ def cancel(ctx: BrokerContext, order_id: str) -> bool:
             )
     if cancelled:
         ctx.drain_pending_events()
+        _release_queues(ctx, (symbol,))
         logger.info("CANCEL order %s", order_id)
     return cancelled
 
@@ -1382,13 +1478,16 @@ def expire_day_orders(ctx: BrokerContext) -> int:
       still-open bracket children are cancelled (``parent expired``),
       or they would wait forever for a parent that will never fill.
 
-    GTT/GTC orders are never touched.
+    GTT/GTC orders are never touched. After the commit, the book-queue
+    levels the ended orders rested at are dropped when no open limit
+    rests there any more (:func:`orders.book_helpers.release_limit_queues`).
     """
     now_dt = ctx.clock.now()
     now = ctx.now_iso()
     open_statuses = (OrderStatus.PENDING.value,
                      OrderStatus.PARTIALLY_FILLED.value)
     ended = 0
+    ended_symbols: set[str] = set()
     with ctx.persistence.transaction() as conn:
         rows = conn.execute(
             "SELECT * FROM orders WHERE account_id = ? AND status IN (?, ?) "
@@ -1410,7 +1509,9 @@ def expire_day_orders(ctx: BrokerContext) -> int:
                 continue
             if _end_day_order(ctx, conn, order, now):
                 ended += 1
+                ended_symbols.add(order.symbol)
     ctx.drain_pending_events()
+    _release_queues(ctx, ended_symbols)
     if ended:
         logger.info("EXPIRE %d DAY/AMO order(s) on account %s",
                     ended, ctx.account_id)

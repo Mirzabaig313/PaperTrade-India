@@ -119,6 +119,45 @@ def test_cancel_partially_filled_order(tmp_path, price_feed, stub_provider):
     assert pos is not None and pos.qty == 3  # 7 unfilled shares dropped
 
 
+def test_cancelled_lot_buy_leaves_an_odd_holding_that_sells_in_full(
+    tmp_path, price_feed, stub_provider,
+):
+    """A 25-lot buy that filled 3 shares in a slice and was then
+    cancelled leaves 3 shares, not a lot multiple. Selling all of them
+    is allowed; selling part of them is not."""
+    from papertrade_india import (
+        Exchange,
+        LotSizeViolation,
+        SettlementConfig,
+        SettlementMode,
+    )
+
+    stub_provider.set("RELIANCE", 1000)
+    broker = IndiaPaperBroker(
+        initial_capital=10_000_000,
+        db_path=tmp_path / "odd_lot.db",
+        account_id="partial",
+        price_feed=price_feed,
+        partial_fill_config=PartialFillConfig(enabled=True, max_per_tick=3),
+        settlement_config=SettlementConfig(mode=SettlementMode.T_PLUS_0),
+        enforce_market_hours=False,
+    )
+    with broker.persistence.transaction() as conn:
+        broker.symbol_master.upsert(conn, symbol="RELIANCE",
+                                    exchange=Exchange.NSE, lot_size=25)
+    order = broker.buy("RELIANCE", 25, order_type=OrderType.LIMIT,
+                       limit_price=1000.0)
+    LimitOrderWatcher(broker, interval_seconds=999).tick()
+    assert broker.get_order(order.id).filled_qty == 3
+    assert broker.cancel_order(order.id) is True
+
+    with pytest.raises(LotSizeViolation, match="whole holding of 3"):
+        broker.sell("RELIANCE", 2)
+    sell = broker.sell("RELIANCE", 3)
+    assert sell.status == OrderStatus.FILLED
+    assert broker.get_position("RELIANCE") is None
+
+
 def test_cancel_all_orders_stops_partial_remainders(
     tmp_path, price_feed, stub_provider,
 ):

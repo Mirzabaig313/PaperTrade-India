@@ -144,6 +144,12 @@ class IndiaPaperBroker(BrokerInterface):
         # Defaults follow the broker's venue (BSE → ``.BO`` quotes and the
         # BSE holiday list). Injected feeds/calendars are used as given.
         venue = str(getattr(exchange, "value", exchange)).upper()
+        if price_feed is None and clock is not None:
+            # The default feed's caches age on the broker clock, so a
+            # replay that moves past the cache TTL fetches a fresh quote.
+            price_feed = PriceFeed(
+                exchange=venue, time_source=lambda: clock.now().timestamp(),
+            )
         self.price_feed = price_feed or PriceFeed(exchange=venue)
         self.calendar = calendar or NSECalendar(exchange=venue)
 

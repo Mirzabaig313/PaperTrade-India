@@ -97,14 +97,26 @@ class NSECalendar:
         closures are added on top. Construct it with the same exchange.
     exchange:
         ``"NSE"`` (default) or ``"BSE"``. Selects
-        ``<exchange>_holidays_*.json``. Only NSE files are bundled today;
-        a BSE calendar with no ``bse_holidays_*.json`` falls back to the
-        NSE files (the equity segments normally close together) and logs
-        that it did. Supply BSE-only closures via ``holidays``,
-        ``holiday_provider`` or a ``bse_holidays_*.json`` file.
+        ``<exchange>_holidays_*.json``. For a year with no file for the
+        venue, a BSE calendar uses that year's NSE file (the equity
+        segments normally close together) and logs that it did. Supply
+        BSE-only closures via ``holidays``, ``holiday_provider`` or a
+        ``bse_holidays_*.json`` file.
+
+    Coverage: a holiday file may carry ``"complete": false`` to say its
+    list is a placeholder. A year counts as covered when a complete file
+    lists it, when the live provider returned dates in it, or when the
+    caller supplied at least one date in it through ``holidays`` (the
+    caller has taken responsibility for that year's list). The first
+    time the calendar is asked about a day in a year that is not
+    covered, it logs one warning: for that year only weekends and the
+    dates it does know are treated as closed. :attr:`covered_years`
+    lists the covered years.
     holidays:
         Extra closure dates for this venue, added to whatever the files
-        and provider supply. Kept across :meth:`reload`.
+        and provider supply. Each year they fall in counts as covered.
+        Kept across :meth:`reload`, as are the live provider's dates
+        and years (the provider is not called again).
     """
 
     def __init__(
@@ -117,7 +129,12 @@ class NSECalendar:
         self.holidays_dir = holidays_dir or DEFAULT_HOLIDAYS_DIR
         self.exchange = str(getattr(exchange, "value", exchange)).upper()
         self._extra_holidays: set[date] = set(holidays or ())
+        # Dates the live provider returned at construction, re-applied
+        # by :meth:`reload` without calling it again.
+        self._live_holidays: set[date] = set()
         self._holidays: set[date] = set()
+        self._covered_years: set[int] = set()
+        self._warned_years: set[int] = set()
         self._load_holidays()
         # Optional live source (Upstox published calendar). Augments the
         # bundled JSON — the API's dates are added on top, and the JSON
@@ -125,14 +142,23 @@ class NSECalendar:
         # None keeps NSECalendar() fully offline (hermetic tests).
         if holiday_provider is not None:
             try:
-                self._holidays |= holiday_provider.closed_dates()
+                self._live_holidays = set(holiday_provider.closed_dates())
             except Exception as e:  # noqa: BLE001 — never break the calendar
                 logger.warning("Live holiday provider failed: %s", e)
+            self._apply_supplied()
 
     # ── Loading ────────────────────────────────────────────────────────
 
+    def _apply_supplied(self) -> None:
+        """Add the caller's and the live provider's dates, and cover
+        every year they fall in: the exchange publishes a whole year at a
+        time, and a caller who passes dates for a year owns that year."""
+        for days in (self._extra_holidays, self._live_holidays):
+            self._holidays |= days
+            self._covered_years |= {d.year for d in days}
+
     def _load_holidays(self) -> None:
-        self._holidays |= self._extra_holidays
+        self._apply_supplied()
         if not self.holidays_dir.exists():
             logger.warning(
                 "Holiday dir %s does not exist; no holidays loaded",
@@ -140,27 +166,58 @@ class NSECalendar:
             )
             return
 
-        paths = sorted(
-            self.holidays_dir.glob(f"{self.exchange.lower()}_holidays_*.json"),
-        )
-        if not paths and self.exchange != "NSE":
-            logger.info(
-                "No %s holiday files in %s; falling back to the NSE list",
-                self.exchange, self.holidays_dir,
+        venue = self.exchange.lower()
+        own = self._load_files(sorted(self.holidays_dir.glob(f"{venue}_holidays_*.json")))
+        if self.exchange != "NSE":
+            # Year by year: a venue file wins, and a year the venue has no
+            # file for borrows the NSE file for that year.
+            borrowed = self._load_files(
+                sorted(self.holidays_dir.glob("nse_holidays_*.json")),
+                skip_years=own,
             )
-            paths = sorted(self.holidays_dir.glob("nse_holidays_*.json"))
+            if borrowed:
+                logger.info(
+                    "No %s holiday file for %s in %s; using the NSE list",
+                    self.exchange, sorted(borrowed), self.holidays_dir,
+                )
+
+    def _load_files(
+        self, paths: list[Path], skip_years: set[int] | None = None,
+    ) -> set[int]:
+        """Load holiday files; return the years they supplied.
+
+        A file whose dates all fall in ``skip_years`` is left out. A year
+        is recorded as covered unless its file says ``"complete": false``.
+        """
+        loaded: set[int] = set()
         for path in paths:
             try:
                 with open(path) as f:
                     data = json.load(f)
-                for d in data.get("holidays", []):
-                    self._holidays.add(date.fromisoformat(d))
+                days = [date.fromisoformat(d) for d in data.get("holidays", [])]
             except (OSError, ValueError, json.JSONDecodeError) as e:
                 logger.warning("Failed to load holidays from %s: %s", path, e)
+                continue
+            years = {d.year for d in days}
+            declared = data.get("year")
+            if isinstance(declared, int):
+                years.add(declared)
+            if skip_years and years and years <= skip_years:
+                continue
+            self._holidays.update(days)
+            loaded |= years
+            if data.get("complete", True):
+                self._covered_years |= years
+        return loaded
 
     def reload(self) -> None:
-        """Re-read holiday files from disk (useful after PR-merging updates)."""
+        """Re-read holiday files from disk (useful after PR-merging updates).
+
+        Dates passed through ``holidays`` and those the live provider
+        returned at construction are kept, with the years they cover.
+        """
         self._holidays.clear()
+        self._covered_years.clear()
         self._load_holidays()
 
     # ── Queries ────────────────────────────────────────────────────────
@@ -168,9 +225,24 @@ class NSECalendar:
     def is_holiday(self, d: date) -> bool:
         return d in self._holidays
 
+    @property
+    def covered_years(self) -> frozenset[int]:
+        """Years this calendar has a complete holiday list for: from a
+        complete file, the live provider, or dates the caller supplied."""
+        return frozenset(self._covered_years)
+
     def is_trading_day(self, d: date) -> bool:
         if d.weekday() >= 5:  # Saturday=5, Sunday=6
             return False
+        if d.year not in self._covered_years and d.year not in self._warned_years:
+            self._warned_years.add(d.year)
+            logger.warning(
+                "No complete %s holiday list for %d: only weekends and the "
+                "dates already known are treated as closed. Supply the "
+                "year's holidays (NSECalendar(holidays=...) or a holiday "
+                "file) or use a live holiday provider.",
+                self.exchange, d.year,
+            )
         return not self.is_holiday(d)
 
     def is_market_open(self, dt: datetime | None = None) -> bool:

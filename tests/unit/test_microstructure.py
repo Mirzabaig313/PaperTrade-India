@@ -226,6 +226,150 @@ class TestQueuePosition:
         assert sim.queue_position("X", OrderSide.BUY, 99.95, 0.05) == 70
 
 
+def _joined(fraction: float = 0.25, volume: int | None = 5_000):
+    """A simulator with one BUY level at 99.95 holding 100 shares ahead."""
+    sim = OrderBookSimulator(OrderBookConfig(
+        enabled=True, levels=3, depth_pct_of_adv=0.01,
+        queue_no_volume_fraction=fraction,
+    ))
+    book = sim.synthesize(symbol="X", last=100.0, bid=99.95, ask=100.05,
+                          adv=10_000, tick_size=0.05)
+    sim.join_queue("X", OrderSide.BUY, 99.95, book, volume=volume)
+    return sim
+
+
+def _pos(sim) -> int | None:
+    return sim.queue_position("X", OrderSide.BUY, 99.95, 0.05)
+
+
+class TestQueueWorkOff:
+    def test_volume_traded_at_the_price_works_off_the_queue(self) -> None:
+        sim = _joined()
+        sim.observe_tick("X", 99.95, 5_030)
+        assert _pos(sim) == 70
+        # Nothing traded since: the fallback step (a quarter of the 100
+        # at join) applies, so a volume that stops rising cannot stall.
+        sim.observe_tick("X", 99.95, 5_030)
+        assert _pos(sim) == 45
+        sim.observe_tick("X", 99.95, 5_200)
+        assert _pos(sim) == 0
+
+    def test_a_day_volume_that_never_rises_still_finishes(self) -> None:
+        sim = _joined()
+        seen = []
+        for _ in range(6):
+            sim.observe_tick("X", 99.95, 5_000)
+            seen.append(_pos(sim))
+        # The first observation only confirms the join's baseline; then
+        # 25 of the 100 at join per tick: at most 1 + ceil(1 / 0.25).
+        assert seen == [100, 75, 50, 25, 0, 0]
+
+    def test_unchanged_volume_after_trading_away_takes_the_step(self) -> None:
+        sim = _joined()
+        sim.observe_tick("X", 100.05, 5_000)   # away from the level
+        sim.observe_tick("X", 99.95, 5_000)    # back, nothing traded
+        assert _pos(sim) == 75
+
+    def test_volume_that_rose_works_off_only_what_traded(self) -> None:
+        sim = _joined()
+        sim.observe_tick("X", 99.95, 5_000)
+        sim.observe_tick("X", 99.95, 5_001)
+        assert _pos(sim) == 99
+
+    def test_level_is_found_by_its_own_price_whatever_the_tick(self) -> None:
+        sim = _joined()
+        # The tick passed in is ignored: 99.95 is not on a 0.10 grid,
+        # and the level is still the one the order joined.
+        assert sim.queue_position("X", OrderSide.BUY, 99.95, 0.10) == 100
+        assert sim.queue_position("X", OrderSide.BUY, 99.95) == 100
+        assert sim.queue_position("X", OrderSide.BUY, 99.9500000001) == 100
+        assert sim.queue_position("X", OrderSide.BUY, 100.0) is None
+
+    def test_off_grid_join_stacks_on_the_same_level(self) -> None:
+        sim = OrderBookSimulator(OrderBookConfig(levels=3))
+        book = sim.book_from_levels("X", last=100.05,
+                                    bids=((100.03, 500),),
+                                    asks=((100.05, 500),), tick_size=0.05)
+        sim.join_queue("X", OrderSide.BUY, 100.03, book)
+        sim.join_queue("X", OrderSide.BUY, 100.03 + 1e-9, book)
+        assert list(sim._queue) == [("X", "buy", 100.03)]
+        assert sim.queue_position("X", OrderSide.BUY, 100.03, 0.05) == 1000
+        sim.retain_queue_levels({("X", "buy", 100.03)})
+        assert sim.queue_position("X", OrderSide.BUY, 100.03, 0.05) == 1000
+
+    def test_retain_narrowed_to_symbols_leaves_the_others(self) -> None:
+        sim = _joined()
+        book = sim.synthesize(symbol="Y", last=10.0, bid=9.95, ask=10.05,
+                              adv=10_000, tick_size=0.05)
+        sim.join_queue("Y", OrderSide.BUY, 9.95, book, volume=1)
+        sim.retain_queue_levels((), symbols={"Y"})
+        assert _pos(sim) == 100
+        assert sim.queue_position("Y", OrderSide.BUY, 9.95) is None
+        assert set(sim._queue_volume) == {("X", "buy", 99.95)}
+
+    def test_volume_traded_away_from_the_price_does_not_count(self) -> None:
+        sim = _joined()
+        sim.observe_tick("X", 100.05, 5_500)  # above a buy limit: no fill
+        assert _pos(sim) == 100
+        # The baseline moved with that tick, so only the 20 since count.
+        sim.observe_tick("X", 99.95, 5_520)
+        assert _pos(sim) == 80
+
+    def test_trading_through_the_price_clears_the_queue(self) -> None:
+        sim = _joined()
+        sim.observe_tick("X", 99.90, 5_000)
+        assert _pos(sim) == 0
+
+    def test_a_drop_in_day_volume_rebases_without_draining(self) -> None:
+        sim = _joined()
+        sim.observe_tick("X", 99.95, 40)  # a new day's counter
+        assert _pos(sim) == 100
+        sim.observe_tick("X", 99.95, 70)
+        assert _pos(sim) == 70
+
+    def test_first_volume_seen_is_only_a_baseline(self) -> None:
+        sim = _joined(volume=None)
+        sim.observe_tick("X", 99.95, 5_000)
+        assert _pos(sim) == 100
+        sim.observe_tick("X", 99.95, 5_010)
+        assert _pos(sim) == 90
+
+    def test_without_volume_the_fallback_always_finishes(self) -> None:
+        sim = _joined(fraction=0.3, volume=None)
+        seen = []
+        for _ in range(10):
+            sim.observe_tick("X", 99.95, None)
+            seen.append(_pos(sim))
+        # 30 of the 100 shares at join per tick, never stuck above zero.
+        assert seen[:4] == [70, 40, 10, 0]
+        assert seen[-1] == 0
+
+    def test_other_symbols_and_sides_are_untouched(self) -> None:
+        sim = _joined()
+        sim.observe_tick("Y", 99.95, 9_999)
+        assert _pos(sim) == 100
+
+    def test_clear_queue_forgets_the_volume_baseline(self) -> None:
+        sim = _joined()
+        sim.clear_queue("X")
+        book = sim.synthesize(symbol="X", last=100.0, bid=99.95, ask=100.05,
+                              adv=10_000, tick_size=0.05)
+        sim.join_queue("X", OrderSide.BUY, 99.95, book)
+        # No baseline after the rejoin: the first volume is not a delta.
+        sim.observe_tick("X", 99.95, 9_000)
+        assert _pos(sim) == 100
+
+    def test_retain_drops_levels_without_a_resting_order(self) -> None:
+        sim = _joined()
+        sim.retain_queue_levels({("Y", "buy", 10.0)})
+        assert _pos(sim) is None
+
+    @pytest.mark.parametrize("fraction", [0.0, -0.1, 1.5])
+    def test_fallback_fraction_must_be_in_range(self, fraction) -> None:
+        with pytest.raises(ValueError, match="queue_no_volume_fraction"):
+            OrderBookConfig(queue_no_volume_fraction=fraction)
+
+
 class TestAlmgrenImpact:
     def test_zero_when_no_adv(self) -> None:
         sim = OrderBookSimulator()

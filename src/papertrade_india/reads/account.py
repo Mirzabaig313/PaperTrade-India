@@ -30,7 +30,15 @@ def summary(broker: IndiaPaperBroker) -> Account:
     the price feed (network-volatile), so the ``equity`` and
     ``unrealized_pl_total`` fields can drift slightly if a fill lands
     mid-call. Acceptable for paper-trading reads.
+
+    ``unsettled_cash`` is the proceeds of delivery sells whose
+    settlement date is still after the broker clock's date, and
+    ``settled_cash`` is ``cash`` minus that, never below zero. The read
+    compares dates rather than calling ``settle_due`` (reads never
+    write), so a summary taken after a restart, or with no watcher
+    running, never reports cash as unsettled past its settlement date.
     """
+    as_of = broker.clock.now().date()
     with broker.persistence.read() as conn:
         acct_row = conn.execute(
             "SELECT cash, realized_pl_total FROM account "
@@ -46,6 +54,9 @@ def summary(broker: IndiaPaperBroker) -> Account:
                 OrderSide.BUY.value, OrderType.LIMIT.value,
             ),
         ).fetchone()["notional"]
+        unsettled = broker.settlement.unsettled_sell_cash(
+            conn, broker.account_id, as_of,
+        )
 
     cash = acct_row["cash"]
     realized = acct_row["realized_pl_total"]
@@ -62,6 +73,7 @@ def summary(broker: IndiaPaperBroker) -> Account:
         realized_pl_total=realized,
         unrealized_pl_total=unrealized,
         currency="INR",
+        unsettled_cash=unsettled,
     )
 
 

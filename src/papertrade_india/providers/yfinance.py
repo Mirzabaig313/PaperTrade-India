@@ -24,6 +24,16 @@ missing timezone whether the symbol is unknown or the lookup itself hit a
 network error. One plain one-day request then decides: if Yahoo knows the
 symbol the range call is reported as a failure, otherwise as empty.
 
+When Yahoo answers an error status with a JSON body, the library raises
+its "prices missing" exception for that too. Where the body carried a
+``status_code``, the library keeps the number in the exception's
+``debug_info``; a server error (5xx), a rate limit (429) or an auth
+refusal (401/403) is then a failure, and any other status (404 for an
+unknown symbol among them) still reads as "no data". A ``chart.error``
+body keeps only its free-text description (its error code and the HTTP
+status are dropped), and a body without ``chart`` raises exactly what an
+empty chart raises, so both still read as "no data".
+
 On a yfinance without ``raise_errors`` or without the exception classes,
 history calls behave as they always did (failures look empty).
 """
@@ -32,6 +42,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import re
 import warnings
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -245,12 +256,45 @@ def _missing_data_errors() -> tuple[type[BaseException], type[BaseException]] | 
     return YFTickerMissingError, YFTzMissingError
 
 
+_STATUS_IN_DEBUG_INFO = re.compile(r"Yahoo status_code = (\d+)")
+
+# Statuses that always mean Yahoo failed: bad or refused auth, rate limit.
+# Any 5xx counts too.
+_FAILED_STATUSES = frozenset({401, 403, 429})
+
+
+def _failed_status(exc: BaseException) -> int | None:
+    """HTTP status of a "prices missing" error that is really a failure.
+
+    yfinance appends ``(Yahoo status_code = N)`` to the exception's
+    ``debug_info`` when Yahoo's JSON body carried a status. Returns ``N``
+    for a 5xx, 401, 403 or 429; ``None`` for any other status (404, an
+    unknown symbol, among them) and when the exception carries no status,
+    so the caller keeps reading it as "no data".
+    """
+    match = _STATUS_IN_DEBUG_INFO.search(str(getattr(exc, "debug_info", "") or ""))
+    if match is None:
+        return None
+    status = int(match.group(1))
+    return status if status >= 500 or status in _FAILED_STATUSES else None
+
+
+def _no_data_or_raise(exc: BaseException) -> None:
+    """Return ``None`` for "no data"; raise when ``exc`` hides a failed fetch."""
+    status = _failed_status(exc)
+    if status is not None:
+        raise ProviderError(f"yfinance: Yahoo answered with status {status}: {exc}") from exc
+    return None
+
+
 def _history(ticker: Any, **kwargs: Any) -> Any:
     """``ticker.history(**kwargs)`` with failures raised, not hidden.
 
     Returns the frame, or ``None`` when Yahoo says it has no data. Raises
     whatever the library raised for a failed fetch (network error, rate
-    limit, outage page); callers map that to :class:`ProviderError`.
+    limit, outage page); callers map that to :class:`ProviderError`. A
+    "prices missing" error that carries a non-404 Yahoo status raises
+    :class:`ProviderError` here (see the module notes).
 
     Uses the per-call ``raise_errors=True`` argument of
     ``Ticker.history`` (present in yfinance 1.8; its deprecation
@@ -279,15 +323,15 @@ def _history(ticker: Any, **kwargs: Any) -> Any:
                 period="1d", raise_errors=True,
                 auto_adjust=kwargs.get("auto_adjust", True),
             )
-        except missing:
-            return None
+        except missing as probe_error:
+            return _no_data_or_raise(probe_error)
         if probe is None or probe.empty:
             return None
         raise ProviderError(
             f"yfinance timezone lookup failed for a symbol Yahoo knows: {e}",
         ) from e
-    except missing:
-        return None
+    except missing as e:
+        return _no_data_or_raise(e)
 
 
 def _f(obj: object, key: str) -> float | None:

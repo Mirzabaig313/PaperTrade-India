@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, cast
 
 from ..domain.exceptions import (
@@ -21,7 +22,7 @@ from ..domain.exceptions import (
     PriceBandViolation,
     StalePriceRejected,
 )
-from ..domain.models import FillQuote, OrderSide
+from ..domain.models import FillQuote, Order, OrderSide, OrderStatus, OrderType
 from ..domain.rules.tick_lot_band import validate_band
 from ..infrastructure.market_hours import IST
 
@@ -30,6 +31,9 @@ if TYPE_CHECKING:  # pragma: no cover
     from ..providers.base import MarketQuote
 
 logger = logging.getLogger(__name__)
+
+# Two prices closer than this are the same price (float noise only).
+_PRICE_TOL = 1e-6
 
 
 def symbol_microstructure(
@@ -441,20 +445,51 @@ def maybe_apply_book_impact(
     return fill.avg_price
 
 
+def _two_sided(mq: MarketQuote | None) -> bool:
+    """True when the quote shows both a positive bid and a positive ask."""
+    return (
+        mq is not None and mq.bid is not None and mq.ask is not None
+        and mq.bid > 0 and mq.ask > 0
+    )
+
+
 def maybe_join_book_queue(
     ctx: BrokerContext,
     symbol: str,
     side: OrderSide,
     limit_price: float,
+    *,
+    market_quote: MarketQuote | None = None,
 ) -> None:
-    """Record a queue position so ``get_queue_position`` works.
+    """Record the queue ahead of a limit at ``limit_price``.
 
-    Soft-fails on any error; queue tracking is observability, not
-    correctness-critical.
+    Seeds the level's shares-ahead from the book (real depth, or the
+    synthetic book) and its volume baseline from the quote's volume
+    (:meth:`OrderBookSimulator.join_queue`). That count is what
+    ``get_queue_position`` reports and, with
+    ``OrderBookConfig.queue_gates_limit_fills`` on, what decides a fill
+    at exactly the limit price (:func:`limit_queue_allows_fill`).
+
+    Only a quote with both a bid and an ask joins: without them there is
+    no book to queue in (the same rule as
+    :func:`maybe_apply_book_impact`), so no queue is recorded and a fill
+    at the limit does not wait. A price better than the order's own
+    best (above the best bid for a BUY, below the best ask for a SELL)
+    joins with 0 ahead: it is alone at a new price. A price deeper than
+    the book's last level on the order's side is not recorded either:
+    the book says nothing about the queue there, so it stays unknown
+    until the watcher sees the market at that price and joins it then
+    (:func:`limit_queue_allows_fill`). ``market_quote``: a rich quote
+    already in hand (the watcher's snapshot); fetched here when omitted.
+    Never raises: a quote that cannot be fetched records nothing.
     """
-    try:
-        mq = ctx.price_feed.get_market_quote(symbol)
-    except Exception:  # noqa: BLE001
+    mq = market_quote
+    if mq is None:
+        try:
+            mq = ctx.price_feed.get_market_quote(symbol)
+        except Exception:  # noqa: BLE001
+            return
+    if not _two_sided(mq):
         return
     tick, _, _ = symbol_microstructure(ctx, symbol)
     if mq.has_depth:
@@ -467,7 +502,131 @@ def maybe_join_book_queue(
             symbol=symbol, last=mq.last, bid=mq.bid, ask=mq.ask,
             adv=float(mq.volume) if mq.volume else None, tick_size=tick,
         )
-    ctx.book_sim.join_queue(symbol, side, limit_price, book)
+    own = book.bids if side == OrderSide.BUY else book.asks
+    if not own:
+        return
+    deepest = own[-1].price
+    beyond = (limit_price < deepest - _PRICE_TOL if side == OrderSide.BUY
+              else limit_price > deepest + _PRICE_TOL)
+    if beyond:
+        return
+    ctx.book_sim.join_queue(symbol, side, limit_price, book,
+                            volume=mq.volume)
+
+
+def limit_queue_gate_on(ctx: BrokerContext) -> bool:
+    """True when the queue decides limit fills at the limit price: the
+    book simulator and its ``queue_gates_limit_fills`` are both on.
+    Read from the simulator's config at call time (it can be swapped)."""
+    cfg = ctx.book_sim.config
+    return bool(cfg.enabled and cfg.queue_gates_limit_fills)
+
+
+def observe_limit_queues(
+    ctx: BrokerContext,
+    quotes: dict[str, FillQuote | None],
+) -> None:
+    """Feed one tick's snapshots to the queue model, once per symbol.
+
+    For each symbol with a snapshot, works off the queues of its tracked
+    levels (:meth:`OrderBookSimulator.observe_tick`) from the snapshot's
+    last price and its quote's cumulative day volume (``None`` when the
+    snapshot has no rich quote or the quote no volume). A stale snapshot
+    (served from the feed's last-known cache) is skipped: it is not
+    evidence that anything traded, and would otherwise drain the queue
+    through the no-volume fallback on every tick the feed is down.
+    """
+    for symbol, quote in quotes.items():
+        if quote is None or quote.is_stale:
+            continue
+        volume = getattr(quote.book, "volume", None) if quote.book else None
+        ctx.book_sim.observe_tick(symbol, quote.price, volume)
+
+
+def retain_limit_queues(ctx: BrokerContext, orders: list[Order]) -> None:
+    """Forget the queue of every level no open LIMIT order in ``orders``
+    rests at (see :meth:`OrderBookSimulator.retain_queue_levels`)."""
+    ctx.book_sim.retain_queue_levels(
+        (o.symbol, o.side.value, o.limit_price) for o in orders
+        if o.order_type == OrderType.LIMIT and o.limit_price is not None
+    )
+
+
+def release_limit_queues(ctx: BrokerContext, symbols: Iterable[str]) -> None:
+    """Forget the queue of every level of ``symbols`` that no open LIMIT
+    order of the account rests at any more.
+
+    Call after the commit that ended an order (filled, cancelled,
+    expired or rejected), never inside the write transaction: the open
+    orders are read from the database, so a level stays while another
+    open order still rests at it. Safe to call for a symbol, or an
+    order, that never joined a queue: a symbol with no tracked level is
+    skipped without a read. Never raises; a failed read leaves the
+    levels for the watcher to prune.
+
+    This is what keeps the queue from growing, and a closed level from
+    counting as queue ahead of the next order at that price, when no
+    watcher prunes it (no watcher running, or
+    ``OrderBookConfig.queue_gates_limit_fills`` off).
+    """
+    tracked = sorted({s for s in symbols if ctx.book_sim.tracks_symbol(s)})
+    if not tracked:
+        return
+    marks = ", ".join("?" for _ in tracked)
+    try:
+        with ctx.persistence.read() as conn:
+            rows = conn.execute(
+                "SELECT symbol, side, limit_price FROM orders "
+                "WHERE account_id = ? AND status IN (?, ?) "
+                "AND order_type = ? AND limit_price IS NOT NULL "
+                f"AND symbol IN ({marks})",
+                (ctx.account_id, OrderStatus.PENDING.value,
+                 OrderStatus.PARTIALLY_FILLED.value, OrderType.LIMIT.value,
+                 *tracked),
+            ).fetchall()
+    except Exception as e:  # noqa: BLE001 — clean-up must never fail a commit
+        logger.debug("Queue clean-up for %s skipped: %s", tracked, e)
+        return
+    ctx.book_sim.retain_queue_levels(
+        ((r["symbol"], r["side"], r["limit_price"]) for r in rows),
+        symbols=tracked,
+    )
+
+
+def limit_queue_allows_fill(
+    ctx: BrokerContext,
+    order: Order,
+    quote: FillQuote,
+) -> bool:
+    """May a resting limit fill at exactly its limit price on ``quote``?
+
+    Called by the watcher only for a limit whose snapshot's last price
+    equals its limit, after :func:`observe_limit_queues` ran for the
+    tick. True when the queue ahead of the order's level
+    (:meth:`OrderBookSimulator.queue_position`, the number
+    ``get_queue_position`` reports) is 0.
+
+    When no queue is known for the level (the order was placed on a
+    broker object that has since been replaced, a triggered STOP_LIMIT,
+    a limit bracket parent or a bracket target leg, none of which join
+    at submission), the order joins now at the back of the book in this
+    snapshot (:func:`maybe_join_book_queue`), and is not worked off on
+    this tick. A snapshot without a two-sided quote cannot seed a queue:
+    the order then fills as it would without the queue rule.
+
+    The level is the order's own ``limit_price``, never that price
+    rounded to the symbol's current tick, so an order whose price is off
+    today's grid (the tick changed since, or tick enforcement is off)
+    finds the level it joined.
+    """
+    ahead = ctx.book_sim.queue_position(order.symbol, order.side,
+                                        order.limit_price)
+    if ahead is None:
+        maybe_join_book_queue(ctx, order.symbol, order.side,
+                              order.limit_price, market_quote=quote.book)
+        ahead = ctx.book_sim.queue_position(order.symbol, order.side,
+                                            order.limit_price)
+    return ahead is None or ahead <= 0
 
 
 __all__ = [
@@ -482,4 +641,9 @@ __all__ = [
     "require_price_in_band",
     "maybe_apply_book_impact",
     "maybe_join_book_queue",
+    "limit_queue_gate_on",
+    "observe_limit_queues",
+    "retain_limit_queues",
+    "release_limit_queues",
+    "limit_queue_allows_fill",
 ]

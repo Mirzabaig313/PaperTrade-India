@@ -85,7 +85,11 @@ try:
 except Exception:  # noqa: BLE001
     UpstoxProvider = None  # type: ignore[assignment]
 
-from .upstox_instruments import UpstoxInstrumentMaster
+from .upstox_instruments import (
+    InstrumentListing,
+    UpstoxInstrumentMaster,
+    sync_symbols_from_upstox,
+)
 
 __all__ = [
     # Base interface
@@ -122,4 +126,6 @@ __all__ = [
     "DhanProvider",
     "UpstoxProvider",
     "UpstoxInstrumentMaster",
+    "InstrumentListing",
+    "sync_symbols_from_upstox",
 ]

@@ -1,5 +1,6 @@
 {
   "year": 2027,
+  "complete": false,
   "source": "Placeholder — refresh once NSE publishes the 2027 calendar.",
   "last_updated": "2025-12-15",
   "note": "Only fixed-date holidays that fall on a weekday in 2027. Holi/Diwali/Eid and other movable holidays must be added via scripts/update_nse_holidays.py once the official NSE calendar is published. Weekends are excluded (already non-trading).",

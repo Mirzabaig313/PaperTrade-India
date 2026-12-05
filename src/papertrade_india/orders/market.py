@@ -170,6 +170,15 @@ def _write_market_fill(
     return realized_pl
 
 
+def _release_queues(ctx: BrokerContext, symbol: str) -> None:
+    """Drop the queue levels of ``symbol`` no open limit rests at any
+    more (after a commit that may have ended one, see
+    :func:`orders.book_helpers.release_limit_queues`)."""
+    from .book_helpers import release_limit_queues  # noqa: PLC0415
+
+    release_limit_queues(ctx, (symbol,))
+
+
 def _log_fill(side: OrderSide, qty: float, symbol: str, price: float,
               fees: float, realized_pl: float) -> None:
     """Log a committed market fill."""
@@ -243,6 +252,7 @@ def square_off_sell(
         if _state.intraday_open_qty(ctx, conn, symbol) <= _QTY_EPSILON:
             _state.cancel_intraday_bracket_legs(ctx, conn, symbol)
     ctx.drain_pending_events()
+    _release_queues(ctx, symbol)
     if sell_qty:
         _log_fill(side, sell_qty, symbol, price, fees_total, realized_pl)
     return sell_qty
@@ -433,6 +443,9 @@ def fill_pending_market(
             _apply_pending_fill(ctx, conn, order, price, fees.total, now)
 
     ctx.drain_pending_events()
+    # A bracket leg's fill cancels its LIMIT sibling (OCO), and a
+    # rejected parent cancels its children: drop their queue levels.
+    _release_queues(ctx, order.symbol)
     if rejection is not None:
         raise OrderRejectedAtFill(
             f"Order {order_id} rejected at fill: {rejection}"

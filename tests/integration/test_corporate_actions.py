@@ -161,8 +161,10 @@ def test_dividend_after_split_uses_post_split_qty(broker, stub_provider):
 # ── Splits and bonuses while intraday shares are open ─────────────────
 
 
-def _intraday_broker(tmp_path, price_feed, clock, account_id="ca"):
-    """T+1 broker with exact prices on a replay clock (no session rules)."""
+def _intraday_broker(tmp_path, price_feed, clock, account_id="ca",
+                     mode=None):
+    """T+1 broker (or ``mode``) with exact prices on a replay clock (no
+    session rules)."""
     from papertrade_india import (
         IndiaPaperBroker,
         LatencyConfig,
@@ -173,6 +175,7 @@ def _intraday_broker(tmp_path, price_feed, clock, account_id="ca"):
         SlippageConfig,
     )
 
+    mode = mode or SettlementMode.T_PLUS_1
     return IndiaPaperBroker(
         initial_capital=1_000_000,
         db_path=tmp_path / "ca_intraday.db",
@@ -181,7 +184,7 @@ def _intraday_broker(tmp_path, price_feed, clock, account_id="ca"):
         enforce_market_hours=False,
         enforce_fresh_prices=False,
         clock=clock,
-        settlement_config=SettlementConfig(mode=SettlementMode.T_PLUS_1),
+        settlement_config=SettlementConfig(mode=mode),
         order_book_config=OrderBookConfig(enabled=False),
         slippage_config=SlippageConfig(bps=0.0),
         latency_config=LatencyConfig(submit_ms_mean=0.0),
@@ -793,3 +796,222 @@ def test_rights_and_dividends_cancel_no_order(broker, stub_provider):
                         subscription_price=2000.0, subscribe=True)
     broker.apply_dividend("RELIANCE", amount_per_share=10.0)
     assert broker.get_order(resting.id).status.value == "pending"
+
+
+# ── The intraday replay memo ──────────────────────────────────────────
+
+
+def _replay_statements(broker):
+    """Count the intraday replay's trade query on this thread's
+    connection (the seam: every replay runs it exactly once, unless the
+    account has no INTRADAY buy order at all)."""
+    seen = []
+    conn = broker.persistence._connect()
+    conn.set_trace_callback(
+        lambda sql: seen.append(sql) if "SELECT t.rowid AS rid" in sql
+        else None,
+    )
+    return seen
+
+
+def _lots_agree(broker):
+    """Memoised and fresh replays agree, account-wide and per symbol,
+    including a second (cached) read."""
+    from papertrade_india.orders import state as st
+
+    ctx = broker._ctx
+    with broker.persistence.read() as conn:
+        for sym in (None, "RELIANCE", "INFY"):
+            fresh = st._replay_intraday_lots(ctx, conn, sym)
+            assert st._intraday_lots(ctx, conn, sym) == fresh, sym
+            assert st._intraday_lots(ctx, conn, sym) == fresh, sym
+        assert st.open_intraday_exposure(ctx, conn) == {
+            s: min(sum(q for _, q in lots),
+                   st.sellable_qty(ctx, conn, s,
+                                   st.ProductType.INTRADAY))
+            for s, lots in st._replay_intraday_lots(ctx, conn).items()
+            if sum(q for _, q in lots) > 1e-9
+        }
+
+
+@pytest.mark.parametrize("mode", ["T+1", "T+0"])
+def test_memoised_intraday_replay_equals_a_fresh_replay(
+    tmp_path, price_feed, stub_provider, mode,
+):
+    from datetime import datetime
+
+    from papertrade_india import ProductType, SettlementMode
+    from papertrade_india.infrastructure.clock import ReplayClock
+
+    settlement = (SettlementMode.T_PLUS_1 if mode == "T+1"
+                  else SettlementMode.T_PLUS_0)
+    clock = ReplayClock(datetime(2026, 5, 22, 10, 0))
+    broker = _intraday_broker(tmp_path, price_feed, clock, mode=settlement)
+    intraday = ProductType.INTRADAY
+    _lots_agree(broker)
+
+    broker.buy("RELIANCE", 10, product_type=intraday)
+    _lots_agree(broker)
+    broker.buy("INFY", 6, product_type=intraday)
+    broker.sell("RELIANCE", 4, product_type=intraday)
+    _lots_agree(broker)
+
+    clock.set(datetime(2026, 5, 25, 10, 5))  # carried over to Monday
+    broker.apply_split("RELIANCE", ratio_num=2, ratio_den=1)
+    _lots_agree(broker)
+    broker.apply_bonus("INFY", ratio_num=1, ratio_den=1)
+    broker.buy("RELIANCE", 3, product_type=intraday)
+    _lots_agree(broker)
+
+    clock.set(datetime(2026, 5, 25, 15, 16))
+    assert broker.square_off_intraday() == 2
+    _lots_agree(broker)
+
+    broker.reset()
+    _lots_agree(broker)
+    broker.buy("INFY", 2, product_type=intraday)
+    _lots_agree(broker)
+
+
+def test_reset_invalidates_the_replay_memo_when_trade_rowids_repeat(
+    tmp_path, price_feed, stub_provider,
+):
+    """A reset deletes the trades, so the next trades reuse their
+    rowids: the highest trade rowid alone would repeat. The reset's own
+    event moves the memo key."""
+    from datetime import datetime
+
+    from papertrade_india import ProductType
+    from papertrade_india.infrastructure.clock import ReplayClock
+    from papertrade_india.orders import state as st
+
+    clock = ReplayClock(datetime(2026, 5, 22, 10, 0))
+    broker = _intraday_broker(tmp_path, price_feed, clock)
+    broker.buy("RELIANCE", 10, product_type=ProductType.INTRADAY)
+    broker.buy("RELIANCE", 5, product_type=ProductType.INTRADAY)
+    with broker.persistence.read() as conn:
+        before = conn.execute("SELECT MAX(rowid) FROM trades").fetchone()[0]
+        assert set(st._intraday_lots(broker._ctx, conn)) == {"RELIANCE"}
+
+    broker.reset()
+    broker.buy("INFY", 3, product_type=ProductType.INTRADAY)
+    broker.buy("INFY", 4, product_type=ProductType.INTRADAY)
+    with broker.persistence.read() as conn:
+        after = conn.execute("SELECT MAX(rowid) FROM trades").fetchone()[0]
+        lots = st._intraday_lots(broker._ctx, conn)
+    assert after == before
+    assert {s: sum(q for _, q in v) for s, v in lots.items()} == {"INFY": 7}
+
+
+def test_second_identical_replay_read_runs_no_replay_query(
+    tmp_path, price_feed, stub_provider,
+):
+    from datetime import datetime
+
+    from papertrade_india import ProductType
+    from papertrade_india.infrastructure.clock import ReplayClock
+    from papertrade_india.orders import state as st
+
+    clock = ReplayClock(datetime(2026, 5, 22, 10, 0))
+    broker = _intraday_broker(tmp_path, price_feed, clock)
+    broker.buy("RELIANCE", 10, product_type=ProductType.INTRADAY)
+    ctx = broker._ctx
+    seen = _replay_statements(broker)
+
+    with broker.persistence.read() as conn:
+        first = st.open_intraday_exposure(ctx, conn)
+        assert len(seen) == 1
+        assert st.open_intraday_exposure(ctx, conn) == first
+        assert st.carried_over_intraday_exposure(ctx, conn) == {}
+        assert len(seen) == 1  # both answered from the memo
+
+    # A returned copy can be changed without touching the memo.
+    with broker.persistence.read() as conn:
+        st._intraday_lots(ctx, conn)["RELIANCE"][0][1] = 999.0
+        assert st.intraday_open_qty(ctx, conn, "RELIANCE") == 10
+    seen.clear()
+
+    broker.buy("RELIANCE", 2, product_type=ProductType.INTRADAY)
+    seen.clear()
+    with broker.persistence.read() as conn:
+        assert st.open_intraday_exposure(ctx, conn) == {"RELIANCE": 12}
+    assert len(seen) == 1  # a new trade: replayed again
+
+    seen.clear()
+    with broker.persistence.transaction() as conn:
+        st._intraday_lots(ctx, conn)
+    assert len(seen) == 1  # never served from the memo in a write
+    broker.persistence._connect().set_trace_callback(None)
+
+
+def test_replay_memo_belongs_to_one_broker_object(
+    tmp_path, price_feed, stub_provider,
+):
+    from datetime import datetime
+
+    from papertrade_india import ProductType
+    from papertrade_india.infrastructure.clock import ReplayClock
+    from papertrade_india.orders import state as st
+
+    clock = ReplayClock(datetime(2026, 5, 22, 10, 0))
+    mine = _intraday_broker(tmp_path, price_feed, clock)
+    mine.buy("RELIANCE", 10, product_type=ProductType.INTRADAY)
+    with mine.persistence.read() as conn:
+        st._intraday_lots(mine._ctx, conn)
+
+    same_db = _intraday_broker(tmp_path, price_feed, clock)
+    assert same_db._ctx.intraday_lots_memo is not mine._ctx.intraday_lots_memo
+    seen = _replay_statements(same_db)
+    with same_db.persistence.read() as conn:
+        st._intraday_lots(same_db._ctx, conn)
+    assert len(seen) == 1  # replays itself, does not trust the other memo
+
+    same_db.buy("RELIANCE", 5, product_type=ProductType.INTRADAY)
+    with mine.persistence.read() as conn:
+        assert st.intraday_open_qty(mine._ctx, conn, "RELIANCE") == 15
+    mine.persistence._connect().set_trace_callback(None)
+
+
+def test_replay_inside_a_write_sees_its_own_trade_and_caches_nothing(
+    tmp_path, price_feed, stub_provider,
+):
+    """A trade written inside the open transaction is in the replay read
+    there; after a rollback the memo has nothing from it, even when the
+    next committed trade reuses its rowid."""
+    from datetime import datetime
+
+    from papertrade_india import OrderSide, OrderStatus, OrderType, ProductType
+    from papertrade_india.infrastructure.clock import ReplayClock
+    from papertrade_india.orders import state as st
+
+    clock = ReplayClock(datetime(2026, 5, 22, 10, 0))
+    broker = _intraday_broker(tmp_path, price_feed, clock)
+    broker.buy("RELIANCE", 10, product_type=ProductType.INTRADAY)
+    ctx = broker._ctx
+    with broker.persistence.read() as conn:
+        assert st.intraday_open_qty(ctx, conn, "RELIANCE") == 10
+
+    class _AbortError(Exception):
+        pass
+
+    now = ctx.now_iso()
+    with pytest.raises(_AbortError), broker.persistence.transaction() as conn:
+        st.record(ctx, conn, order_id="ghost", symbol="RELIANCE",
+                  side=OrderSide.BUY, qty=50, order_type=OrderType.MARKET,
+                  status=OrderStatus.FILLED, filled_qty=50,
+                  filled_avg_price=2500.0, limit_price=None, fees_paid=0.0,
+                  realized_pl=0.0, time_in_force="DAY", created_at=now,
+                  filled_at=now, product_type=ProductType.INTRADAY)
+        st.record_trade(ctx, conn, order_id="ghost", symbol="RELIANCE",
+                        side=OrderSide.BUY, qty=50, price=2500.0, fees=0.0,
+                        realized_pl=0.0, executed_at=now)
+        assert st.intraday_open_qty(ctx, conn, "RELIANCE") == 60
+        assert st._intraday_balances(ctx, conn) == {"RELIANCE": 60}
+        raise _AbortError
+
+    with broker.persistence.read() as conn:
+        assert st.intraday_open_qty(ctx, conn, "RELIANCE") == 10
+    broker.buy("RELIANCE", 1, product_type=ProductType.INTRADAY)
+    with broker.persistence.read() as conn:
+        assert st.intraday_open_qty(ctx, conn, "RELIANCE") == 11
+        assert st._intraday_balances(ctx, conn) == {"RELIANCE": 11}

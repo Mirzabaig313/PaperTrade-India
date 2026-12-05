@@ -1,17 +1,25 @@
 """T+1 settlement and intraday auto-square-off.
 
 India moved to T+1 settlement in 2023 (full rollout by Jan 2024). The
-practical effect on a retail trader:
+practical effect on a retail trader, and how the simulator models it:
 
-- A SELL credits proceeds to ``cash`` on T+1, not T+0. Until then the
-  cash exists but isn't withdrawable to the bank — though for most
-  paper-trading purposes you can still re-buy with it.
-- A BUY debits cash immediately but the shares aren't deliverable until
-  T+1. You cannot sell what you don't have, even if your limit order
-  filled this morning.
+- A delivery SELL credits its proceeds (net of fees) to ``cash`` at
+  trade time, so they can be used to buy again the same day. Until the
+  settlement date they count as *unsettled*: the account summary
+  reports them as ``unsettled_cash`` and leaves them out of
+  ``settled_cash`` (what a real account would let you withdraw). The
+  simulator has no payout or withdrawal operation; the split is
+  reported, never enforced. Settling moves no cash.
+- A delivery BUY debits cash immediately but the shares aren't
+  deliverable until the settlement date. You cannot sell what you
+  don't have, even if your limit order filled this morning.
+- The settlement date is the next *trading* day of the broker's
+  exchange calendar, so weekends and that exchange's holidays are
+  skipped. An engine with no calendar skips weekends only. A pending
+  row keeps the date it was written with.
 - INTRADAY (MIS) trades sidestep both: the broker squares off any open
   MIS position at 15:15 IST, no demat involvement, no DP charge, no
-  delivery.
+  delivery, and no unsettled cash. Nor is there any in T+0 mode.
 
 Real-world deviations we don't model:
 - BTST (Buy Today Sell Tomorrow) using auctioned shares — too edge-case.
@@ -27,9 +35,13 @@ This module provides:
 - :class:`PendingSettlement` — a single row in the queue.
 - :class:`SettlementEngine` — drives the queue against the broker.
 
-The broker hosts an instance and calls :meth:`settle_due` on each tick
-and at session close. Persistence lives in a new ``pending_settlements``
-table added in migration v2.
+The broker hosts an instance. Rows are rolled by
+``IndiaPaperBroker.settle_due()``, which the limit-order watcher calls
+once per day change (and every N ticks with ``settle_due_every``), or
+which you call yourself. Reads do not depend on that roll having run:
+they compare each row's settlement date with the broker clock.
+Persistence lives in a new ``pending_settlements`` table added in
+migration v2.
 """
 
 from __future__ import annotations
@@ -40,8 +52,12 @@ import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from enum import Enum
+from typing import TYPE_CHECKING
 
 from ..infrastructure.market_hours import IST
+
+if TYPE_CHECKING:  # pragma: no cover
+    from ..infrastructure.market_hours import NSECalendar
 
 logger = logging.getLogger(__name__)
 
@@ -50,9 +66,10 @@ class SettlementMode(str, Enum):
     """How the simulator settles cash and shares.
 
     - ``T_PLUS_1``: realistic Indian settlement (default since v0.2).
-      Sells produce a pending-cash row that converts to spendable cash
-      on the next trading day. Buys reduce ``deliverable_qty`` until
-      T+1 — you can't sell what you bought today on a delivery account.
+      Delivery sells credit spendable cash at once and record a pending
+      row; the proceeds count as unsettled (not withdrawable) until the
+      next trading day. Buys reduce ``deliverable_qty`` until T+1 — you
+      can't sell what you bought today on a delivery account.
     - ``T_PLUS_0``: legacy mode. Cash settles instantly. Use this for
       backtests that pre-date T+1 (NSE's T+1 rollout was Jan 2024) or
       when you want the simpler "money is fungible immediately" model.
@@ -101,8 +118,9 @@ class PendingSettlement:
         Number of shares involved (informational; cash deltas are
         already in ``account.cash``).
     cash_delta:
-        Cash to credit (sells, positive) or debit (buys, usually 0
-        because buys debit immediately) when the row settles.
+        For a sell, the proceeds net of fees, already credited to
+        ``account.cash`` at trade time; they count as unsettled until
+        ``settle_on``. Always 0 for a buy (buys debit immediately).
     settle_on:
         ISO date the row becomes ``"settled"``.
     status:
@@ -160,14 +178,46 @@ class SettlementEngine:
     and events flow through the canonical execution path. Keeping the
     engine free of the broker's internals avoids a circular import and
     makes the engine unit-testable.
+
+    ``calendar`` (an :class:`~papertrade_india.NSECalendar`, or anything
+    with ``next_trading_day(date) -> date``) sets the settlement date:
+    the next trading day of that exchange, skipping its holidays. The
+    broker binds its own calendar when it builds its context, so a BSE
+    broker settles on the BSE calendar. An engine with no calendar
+    (constructed standalone and never bound) falls back to skipping
+    weekends only, and so would settle on an exchange holiday.
     """
 
-    def __init__(self, config: SettlementConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: SettlementConfig | None = None,
+        calendar: NSECalendar | None = None,
+    ) -> None:
         self.config = config or SettlementConfig()
+        self.calendar = calendar
 
     @property
     def mode(self) -> SettlementMode:
         return self.config.mode
+
+    def set_calendar(self, calendar: NSECalendar | None) -> None:
+        """Use ``calendar`` for settlement dates from now on.
+
+        Only rows written afterwards are affected: a pending row keeps
+        the date it was written with. ``None`` restores the weekend-only
+        rule.
+        """
+        self.calendar = calendar
+
+    def settlement_date(self, trade_date: date) -> date:
+        """The date a delivery trade made on ``trade_date`` settles.
+
+        The next trading day of the bound calendar; with no calendar,
+        the next weekday.
+        """
+        if self.calendar is not None:
+            return self.calendar.next_trading_day(trade_date)
+        return _next_business_day(trade_date)
 
     # ── Enqueue ──────────────────────────────────────────────────────
 
@@ -184,16 +234,16 @@ class SettlementEngine:
         """Record a pending T+1 sell. Returns the row id, or ``None``
         when the engine is in T+0 mode (no row needed).
 
-        ``cash_credit`` is the *additional* cash that will land on T+1
-        beyond what's already been credited. In our default model,
-        sells already credit cash on T+0 (so the user can buy back),
-        and ``cash_credit`` records the bookkeeping rather than another
-        movement. Callers can pass 0 when they want shares-only tracking.
+        ``cash_credit`` is the sale's proceeds net of fees, which the
+        caller has already credited to ``account.cash`` (so the user can
+        buy back the same day). Settling moves no further cash; the
+        amount is what :meth:`unsettled_sell_cash` reports until the
+        settlement date (see :meth:`settlement_date`).
         """
         if self.config.mode != SettlementMode.T_PLUS_1:
             return None
         sid = uuid.uuid4().hex[:12]
-        settle_on = _next_business_day(trade_date)
+        settle_on = self.settlement_date(trade_date)
         conn.execute(
             "INSERT INTO pending_settlements "
             "(id, account_id, symbol, side, qty, cash_delta, "
@@ -226,7 +276,7 @@ class SettlementEngine:
         if self.config.mode != SettlementMode.T_PLUS_1:
             return None
         sid = uuid.uuid4().hex[:12]
-        settle_on = _next_business_day(trade_date)
+        settle_on = self.settlement_date(trade_date)
         conn.execute(
             "INSERT INTO pending_settlements "
             "(id, account_id, symbol, side, qty, cash_delta, "
@@ -280,6 +330,11 @@ class SettlementEngine:
         no further account.cash mutation is needed; this just retires
         the bookkeeping. For deliverable-qty tracking it's the moment
         a buy turns "free for sale."
+
+        Nothing depends on this running on time: the reads
+        (:meth:`unsettled_buy_qty`, :meth:`unsettled_sell_cash`) compare
+        ``settle_on`` with their own ``as_of``, so a row whose date has
+        passed counts as settled even before it is rolled.
         """
         cur = conn.execute(
             "UPDATE pending_settlements "
@@ -338,6 +393,33 @@ class SettlementEngine:
         ).fetchone()
         return float(row["in_flight"]) if row else 0.0
 
+    def unsettled_sell_cash(
+        self,
+        conn: sqlite3.Connection,
+        account_id: str,
+        as_of: date,
+    ) -> float:
+        """Proceeds of DELIVERY sells, net of fees, still unsettled on
+        ``as_of``.
+
+        These proceeds are already in ``account.cash`` and can be used
+        to buy; they are just not withdrawable yet. A row counts while
+        its settlement date is after ``as_of``, whether or not
+        :meth:`settle_due` has rolled it, so the answer is right after a
+        restart or with no watcher running. Buy rows never count. Always
+        0 in T+0 mode (intraday sells are never enqueued).
+        """
+        if self.config.mode != SettlementMode.T_PLUS_1:
+            return 0.0
+        row = conn.execute(
+            "SELECT COALESCE(SUM(cash_delta), 0) AS unsettled "
+            "FROM pending_settlements "
+            "WHERE account_id = ? AND side = 'sell' "
+            "AND status = 'pending' AND settle_on > ?",
+            (account_id, as_of.isoformat()),
+        ).fetchone()
+        return float(row["unsettled"]) if row else 0.0
+
     # ── Auto square-off helper ───────────────────────────────────────
 
     def is_square_off_time(self, now: datetime) -> bool:
@@ -373,12 +455,9 @@ class SettlementEngine:
 def _next_business_day(d: date) -> date:
     """Naive next-business-day: skip weekends.
 
-    We deliberately don't import the NSE holiday calendar here — the
-    settlement engine is a low-level component and the calendar lives
-    one layer up in the broker. In practice "settle on Monday after
-    a Friday trade" is the common case and weekend skipping is enough
-    for paper-trading; users who care about Diwali settlement quirks
-    can subclass and override.
+    The fallback for an engine with no calendar bound (see
+    :meth:`SettlementEngine.settlement_date`); it does not know
+    exchange holidays.
     """
     nxt = d + timedelta(days=1)
     while nxt.weekday() >= 5:  # Sat=5, Sun=6

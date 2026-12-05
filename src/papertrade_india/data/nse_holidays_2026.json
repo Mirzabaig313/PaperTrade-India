@@ -1,5 +1,6 @@
 {
   "year": 2026,
+  "complete": true,
   "source": "NSE trading holidays as published through the Upstox market-holidays API",
   "last_updated": "2026-11-28",
   "note": "Dates on which NSE is closed for trading. Weekends are excluded (already non-trading). Refresh with the live holiday provider or scripts/update_nse_holidays.py.",

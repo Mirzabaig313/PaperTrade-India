@@ -108,7 +108,10 @@ include = [
     "tests",
     "examples",
     "docs",
+    "app.py",
+    "scripts/update_nse_holidays.py",
     "README.md",
+    "QUICKSTART.md",
     "LICENSE",
     "CHANGELOG.md",
 ]

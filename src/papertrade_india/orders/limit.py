@@ -2,8 +2,8 @@
 
 Two entry points:
 
-- :func:`queue` — persist a new PENDING limit order and optionally
-  prime its book-queue position.
+- :func:`queue` — persist a new PENDING limit order and, with the book
+  simulator on, record the queue ahead of it at its price.
 - :func:`fill` — called by :class:`LimitOrderWatcher` when the market
   crosses the limit price; handles partial fills, bracket OCO, and
   settlement.
@@ -31,6 +31,7 @@ from . import state as _state
 from .book_helpers import (
     band_limits,
     maybe_join_book_queue,
+    release_limit_queues,
     require_contra_liquidity,
     require_fresh_quote,
     require_price_in_band,
@@ -128,9 +129,12 @@ def fill(
     refused with :class:`InsufficientLiquidityError` before any write,
     the same rule as a market order, and the order stays open for a
     later tick. Triggered STOP_LIMITs and limit bracket legs fill here
-    too. Book depth does not cap a limit fill (no queue or depth
-    modelling for limits), and a bare price has no book, so it is never
-    refused this way.
+    too. Book depth does not cap a limit fill, and a bare price has no
+    book, so it is never refused this way. Whether the queue ahead of a
+    limit lets it fill at exactly its price is decided by the caller
+    before calling here (the watcher, see
+    :func:`orders.book_helpers.limit_queue_allows_fill`), not by this
+    function.
 
     ``auction``: for a caller that crosses resting orders itself and
     hands over a snapshot whose ``price`` is the matched price and whose
@@ -187,6 +191,10 @@ def fill(
     terminal state with ``rejection_reason`` (see
     :func:`orders.state.reject_at_fill`) and :class:`OrderRejectedAtFill`
     is raised after the commit.
+
+    Queue clean-up: once the order is filled in full or rejected, its
+    book-queue level is dropped after the commit unless another open
+    limit still rests there (:func:`orders.book_helpers.release_limit_queues`).
 
     Price band: the fill price (after any limit slippage) is checked
     against today's daily band before the transaction. The watcher fills
@@ -253,6 +261,10 @@ def fill(
             )
 
     ctx.drain_pending_events()
+    if terminal or rejection is not None:
+        # The order (and any OCO sibling or child cancelled with it) no
+        # longer rests at its level.
+        release_limit_queues(ctx, (order.symbol,))
 
     if rejection is not None:
         raise OrderRejectedAtFill(

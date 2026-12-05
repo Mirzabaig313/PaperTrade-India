@@ -162,6 +162,46 @@ Work toward 0.2.0. The database moves to schema version 6 on first open
 - `CircuitOpenError`, raised when a circuit breaker refuses a call.
 - Indexes on `trades(account_id, symbol, executed_at)` and
   `orders(account_id, product_type)` (migration 6).
+- **Limit orders respect the queue ahead of them.** With the order-book
+  simulator on, a resting limit at price P fills at once when the market
+  trades through P. When the market trades exactly at P, it fills only
+  after the shares estimated ahead of it at P have been worked off by
+  traded volume. On a feed with no volume, or one whose volume did not
+  rise since the last tick, each tick at P works off
+  `OrderBookConfig.queue_no_volume_fraction` (default 0.25) of the queue
+  the order joined with, so an order waits at most five ticks at its
+  price. A level is the order's own limit price and survives a tick-size
+  change, and it is dropped as soon as no open order rests there.
+  `get_queue_position()` reports the number the rule uses. Set
+  `OrderBookConfig(queue_gates_limit_fills=False)` to fill at the limit
+  as before.
+- **Official lot and tick sizes.** `papertrade-india sync-symbols
+  --exchange NSE|BSE`, or `sync_symbols_from_upstox(broker, exchange=...)`,
+  loads names, ISINs, market lots and tick sizes for listed shares from
+  the public exchange instrument file. It needs no credentials.
+  `MicrostructureConfig(missing_lot_size="reject")` refuses orders for
+  symbols with no lot on record, raising `LotSizeUnknown`. A sell that
+  closes out a whole holding is always allowed, whatever the lot, so an
+  odd holding can be exited.
+  `UpstoxInstrumentMaster(exchange="BSE")` reads the BSE file.
+- **Settled and unsettled cash.** `Account` has `unsettled_cash` (proceeds
+  of delivery sells still waiting to settle) and `settled_cash`. The CLI
+  `account` and `status` views show both. `cash` and `buying_power` are
+  unchanged, and the split is reported, not enforced.
+- **Replay drives the price cache.** `PriceFeed(time_source=...)` ages
+  the feed's caches on any clock; a broker given a `clock` and no feed
+  wires this up itself. `PriceFeed(reject_future_quotes=True)` skips a
+  quote stamped after the feed's "now", for replays on a historical or
+  stub provider. Live providers always stamp the present.
+- `NSECalendar.covered_years`, and a one-time warning when the calendar
+  is asked about a year it has no complete holiday list for. A year
+  counts as covered when a bundled file marks it complete, the live
+  holiday provider returned dates for it, or you supplied dates for it
+  through `holidays=`.
+- `SymbolMaster.load_csv(overwrite=False)` adds only symbols the master
+  does not have yet.
+- The source distribution includes `app.py`, `QUICKSTART.md` and
+  `scripts/update_nse_holidays.py`.
 
 ### Fixed
 
@@ -177,6 +217,22 @@ Work toward 0.2.0. The database moves to schema version 6 on first open
 - **Intraday replay under a rewound replay clock.** A split or bonus
   scales exactly the trades committed before it.
 - **Bracket exit legs** are capped by what their own bracket holds.
+- **Settlement dates skip exchange holidays.** Delivery trades settle on
+  the next trading day of the broker's exchange calendar. They used to
+  skip weekends only.
+- **The Streamlit app and the MCP server example run a limit-order
+  watcher**, so limit orders placed through them fill, expire and square
+  off. `PAPERTRADE_INDIA_WATCHER_INTERVAL` sets the poll interval in
+  seconds (default 5).
+- **Yahoo error statuses.** A server-error, rate-limit or auth status in
+  Yahoo's JSON body is a provider failure, not "no data".
+- **`quickstart()` no longer overwrites symbol data.** Its bundled sample
+  is loaded add-only, so a second call keeps synced names, lots, ticks
+  and delistings.
+- **A BSE calendar borrows NSE holidays year by year**, only for years it
+  has no BSE file for.
+- The intraday square-off passes are cached per broker and recomputed
+  only when a trade, a split or bonus, or a reset has been recorded.
 
 ### Changed
 
@@ -189,6 +245,21 @@ Work toward 0.2.0. The database moves to schema version 6 on first open
   catch `ProviderError`.
 - An order can be refused by the price band when the quote has no
   previous close but one was seen earlier in the session.
+- **A resting limit at exactly its price may wait** for the queue ahead
+  where it used to fill at once (see Added).
+- **After `sync-symbols`, official tick sizes apply.** A limit price that
+  passed the ₹0.05 default can be refused, and SME shares require whole
+  lots for buys and sells.
+- A delivery buy on the day before an exchange holiday cannot be sold
+  until the trading day after the holiday.
+- A replay broker on the default feed refreshes quotes on simulated
+  time: a cached quote is kept until the replay clock has moved past the
+  cache lifetime (5 seconds by default).
+- The calendar logs a warning the first time it is asked about a year
+  with no complete holiday list. Backtests over years without bundled
+  holidays will see it once per year; pass `holidays=` to silence it.
+- `examples/05_mcp_server.py` builds its server in `main()`; run it with
+  `python examples/05_mcp_server.py`.
 
 ### Architecture refactor (internal, no public API changes)
 

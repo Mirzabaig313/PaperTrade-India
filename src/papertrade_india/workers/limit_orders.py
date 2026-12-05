@@ -31,6 +31,7 @@ from ..domain.exceptions import (
     OrderRejectedAtFill,
 )
 from ..domain.models import FillQuote, Order, OrderSide, OrderStatus, OrderType
+from ..execution.book import same_price
 from ..infrastructure.market_hours import SessionPhase
 
 if TYPE_CHECKING:  # avoid runtime circular import
@@ -58,14 +59,32 @@ class LimitOrderWatcher(threading.Thread):
          triggered), then fill BUY limits when ``price <= limit_price``
          and SELL limits when ``price >= limit_price``. The snapshot that
          decided the cross is handed to the fill, which guards and
-         prices from it.
+         prices from it. With the order-book simulator on and its
+         ``queue_gates_limit_fills`` on (both default), a limit whose
+         price is exactly the last price fills only once the queue
+         estimated ahead of it at that price is worked off; a last
+         price beyond the limit fills whatever the queue (see
+         :class:`~papertrade_india.execution.book.OrderBookConfig`).
+         The queue is worked off once per symbol per tick from the
+         snapshot's volume, before any order joins a queue on that
+         tick. A limit with no known queue (placed on an earlier broker
+         object, a triggered STOP_LIMIT, a bracket's limit entry or
+         target leg) joins at the back of the book in the snapshot of
+         the first tick that sees it at its price. Waiting on the queue
+         is not a refusal: it is logged at DEBUG only and never enters
+         the refusal memo. Levels no open limit rests at are
+         forgotten every tick. Pre-open auction fills never consult the
+         queue: they cross at the equilibrium price.
 
     Correctness state (what is expired, triggered, filled or still
     exposed) lives in the database and is re-derived every tick, so a
-    restart or a missed tick changes nothing. The only in-memory state
+    restart or a missed tick changes nothing. The in-memory state
     besides the once-a-day auction flag is which retryable refusals
     (of orders, and of square-off sales per symbol, reason and day)
-    were already logged.
+    were already logged, and the broker's queue estimate, which a
+    restart rebuilds as described in step 5 (so after a restart a
+    resting order's place in the queue is an estimate from the book at
+    that moment, not where it was).
 
     Failures inside a tick are logged but never bubble — a flaky price
     feed shouldn't kill the watcher.
@@ -292,6 +311,14 @@ class LimitOrderWatcher(threading.Thread):
         self._refusals = {
             k: v for k, v in self._refusals.items() if k in open_ids
         }
+        from ..orders import book_helpers as _book  # noqa: PLC0415
+
+        ctx = self.broker._ctx
+        queue_gate = _book.limit_queue_gate_on(ctx)
+        if queue_gate:
+            # Levels no open limit rests at any more are forgotten, so a
+            # filled or cancelled order's queue never delays a new one.
+            _book.retain_limit_queues(ctx, all_pending + partials)
 
         limits: list = []
         stops: list = []
@@ -323,6 +350,11 @@ class LimitOrderWatcher(threading.Thread):
             except Exception as e:  # noqa: BLE001
                 logger.warning("Price unavailable for %s: %s", s, e)
                 quotes[s] = None
+        if queue_gate:
+            # Once per symbol per tick, before any order joins a queue on
+            # this tick (a level joined now is not worked off until the
+            # next one).
+            _book.observe_limit_queues(ctx, quotes)
 
         # ── Stop triggers first: a stop firing this tick could cancel a
         # bracket sibling and shorten the limits list we'd otherwise hit.
@@ -368,6 +400,19 @@ class LimitOrderWatcher(threading.Thread):
                 or (order.side == OrderSide.SELL and price >= order.limit_price)
             )
             if not should_fill:
+                continue
+            # The same price rule the queue levels are matched by.
+            at_limit = same_price(price, order.limit_price)
+            if (
+                queue_gate and at_limit
+                and not _book.limit_queue_allows_fill(ctx, order, quote)
+            ):
+                # Waiting behind the queue at the limit is the normal
+                # course of a resting order, not a refusal: no warning,
+                # nothing in the refusal memo.
+                logger.debug("Limit order %s waits at ₹%.2f behind the "
+                             "queue ahead of it", order.id,
+                             order.limit_price)
                 continue
             remaining = order.qty - order.filled_qty
             slice_qty = self.broker.partial_fill_config.fill_qty(remaining)

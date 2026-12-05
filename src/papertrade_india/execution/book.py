@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date
 
@@ -27,6 +29,20 @@ from ..domain.models import OrderSide
 from ..domain.rules.tick_lot_band import round_to_tick
 
 logger = logging.getLogger(__name__)
+
+# Two prices closer than this are the same price (prices sit on a tick
+# grid of at least a paisa; this only absorbs float noise).
+_PRICE_TOL = 1e-6
+
+
+def same_price(a: float, b: float) -> bool:
+    """True when ``a`` and ``b`` are the same price (within float noise).
+
+    The one rule for matching a resting limit to a queue level: join,
+    lookup, observation, retention and clean-up all compare the order's
+    own limit price with this, never a price rounded to the tick.
+    """
+    return math.isclose(a, b, rel_tol=0.0, abs_tol=_PRICE_TOL)
 
 
 @dataclass(frozen=True)
@@ -43,6 +59,40 @@ class OrderBookConfig:
     Defaults are tuned for liquid Indian large-caps (RELIANCE, TCS,
     HDFCBANK). For a small-cap, drop ``depth_pct_of_adv`` to ~0.0005 and
     raise ``default_spread_bps`` to ~25.
+
+    Queue ahead of resting limits
+    -----------------------------
+    ``queue_gates_limit_fills`` (default True; only acts while
+    ``enabled`` is True) makes the estimated queue decide limit fills
+    at exactly the limit price. A resting limit at price P fills at
+    once when the market trades THROUGH P (last below P for a buy,
+    above P for a sell): everything resting at P was taken. When the
+    market trades AT P it fills only after the shares estimated ahead
+    of it at P have been worked off. Each tick that prints at P reduces
+    that estimate by the volume traded since the previous tick (the
+    rise in the quote's cumulative day volume). A tick whose quote has
+    no volume at all reduces it by ``queue_no_volume_fraction`` of the
+    queue the level joined with (at least one share), so on a feed
+    without volume an order waits at most ``ceil(1 / fraction)`` ticks
+    at its price. A tick at the price whose volume did not rise since
+    the previous observation (a replay or stub feed, a provider that
+    caches the field or always sends the same number) takes the same
+    step, except the first observation after the level was joined, which
+    only confirms the join's baseline. So with a day volume that never
+    rises an order waits at most ``1 + ceil(1 / fraction)`` ticks at its
+    price after the tick its level was joined on (5 at the default
+    0.25; a level the watcher joins, after a restart or for a triggered
+    stop-limit or bracket target, also spends the joining tick); a tick
+    on which volume rose works off exactly the volume traded. A drop in
+    the volume (the provider's day counter restarted) only resets the
+    baseline. With the option off, or the book
+    disabled, a limit fills as soon as the last price reaches it.
+
+    The level a resting limit queues at is its own limit price, as
+    given, never re-rounded to the symbol's current tick: an order
+    placed on one tick grid keeps its place when the tick later changes
+    (a symbol sync), and one placed off the grid (tick enforcement off)
+    is tracked at its own price.
     """
 
     enabled: bool = True               # default ON for active development
@@ -56,6 +106,19 @@ class OrderBookConfig:
     # ADV is a reasonable starting point for Indian large-caps.
     almgren_coeff_bps: float = 50.0
     almgren_exponent: float = 0.5      # square-root impact
+    # A limit at exactly its price waits for the queue ahead of it (see
+    # the class docstring). Off: fills as soon as last reaches the limit.
+    queue_gates_limit_fills: bool = True
+    # Share of the queue a level joined with that one tick at the price
+    # works off when the quote carries no volume. In (0, 1].
+    queue_no_volume_fraction: float = 0.25
+
+    def __post_init__(self) -> None:
+        if not 0.0 < self.queue_no_volume_fraction <= 1.0:
+            raise ValueError(
+                f"queue_no_volume_fraction must be in (0, 1], got "
+                f"{self.queue_no_volume_fraction!r}",
+            )
 
 
 @dataclass(frozen=True)
@@ -113,10 +176,19 @@ class MarketFill:
 class OrderBookSimulator:
     """Parametric L2 book + queue position bookkeeping.
 
-    Stateful only as far as queue position is concerned: each pending
-    limit order reserves a "shares-ahead" slot at its price level. As
-    the simulator observes trades at that level, ahead-of-me size
-    decreases until the order fills.
+    Stateful only as far as queue position is concerned: a resting
+    limit order reserves a "shares-ahead" count at its price level, and
+    as the simulator observes trading at that level the count goes down
+    until the order may fill (:meth:`observe_tick`, and
+    ``OrderBookConfig.queue_gates_limit_fills``).
+
+    The queue is an estimate, kept per price level (symbol, side,
+    price), not per order, and in memory only: a new broker object (a
+    restart) starts with no queue at all, and a resting order's level
+    is joined afresh at the back of the book shown at the first watcher
+    tick that sees it. A second order of ours joining a level we already
+    track is placed behind the first, and both then wait on that one
+    count, which can only make the earlier order wait longer.
 
     For market orders, the simulator walks the synthesized book to
     produce a realistic VWAP fill plus an impact cost in bps.
@@ -126,6 +198,16 @@ class OrderBookSimulator:
         self.config = config or OrderBookConfig()
         # Per-symbol queue tracking: {(symbol, side, price): shares_ahead}.
         self._queue: dict[tuple[str, str, float], int] = {}
+        # Per level: the shares ahead when it was (last) joined, the base
+        # for the no-volume fallback; and the cumulative day volume seen
+        # at the last observation, the base for the next volume delta.
+        self._queue_seed: dict[tuple[str, str, float], int] = {}
+        self._queue_volume: dict[tuple[str, str, float], int] = {}
+        # Levels joined (or re-joined) and not yet observed: their first
+        # observation with an unchanged volume only confirms the baseline.
+        self._queue_unobserved: set[tuple[str, str, float]] = set()
+        # The watcher thread and order submission both touch the queue.
+        self._queue_lock = threading.Lock()
         # (topic, symbol) pairs already reported by :meth:`note_once`.
         self._noted: set[tuple[str, str]] = set()
         # (symbol, exchange) -> (trading session, previous close) last
@@ -374,26 +456,107 @@ class OrderBookSimulator:
         side: OrderSide,
         price: float,
         book: OrderBook,
+        *,
+        volume: int | None = None,
     ) -> int:
         """Record that a new limit order is joining the back of the queue
         at ``(symbol, side, price)``. Returns its initial shares-ahead.
 
-        We use the synthesized depth at that level as the ahead-of-me
-        seed. Subsequent orders at the same price level stack behind us
-        (their ahead = ours + our_qty).
+        We use the book's depth at that level as the ahead-of-me seed (0
+        when the price is not one of the book's levels). A later join at
+        a level already tracked stacks behind it: the level's count
+        becomes the depth shown now plus what was already counted.
+
+        The level is identified by ``price`` itself (matched with
+        :func:`same_price`), not by ``price`` rounded to the book's tick.
+
+        ``volume``: the cumulative day volume of the quote the book was
+        built from, if known; it is the baseline :meth:`observe_tick`
+        measures the next volume traded against.
         """
         levels = book.bids if side == OrderSide.BUY else book.asks
         ahead = 0
         for level in levels:
-            if math.isclose(level.price, price, rel_tol=0.0, abs_tol=1e-6):
+            if same_price(level.price, price):
                 ahead = level.size
                 break
-        key = (symbol, side.value, round_to_tick(price, book.tick_size) or price)
-        # Stack behind any existing orders we've already queued at this level.
-        existing = self._queue.get(key, 0)
-        total = ahead + existing
-        self._queue[key] = total
+        with self._queue_lock:
+            # Stack behind any existing orders we've already queued at
+            # this level.
+            key = (self._find_level(symbol, side.value, price)
+                   or (symbol, side.value, float(price)))
+            existing = self._queue.get(key, 0)
+            total = ahead + existing
+            self._queue[key] = total
+            self._queue_seed[key] = total
+            self._queue_unobserved.add(key)
+            if volume is not None:
+                self._queue_volume[key] = int(volume)
+            else:
+                self._queue_volume.pop(key, None)
         return total
+
+    def observe_tick(
+        self,
+        symbol: str,
+        last: float,
+        volume: int | None,
+    ) -> None:
+        """Work off the queues of ``symbol`` from one quote observation.
+
+        Call once per symbol per tick, with the quote's last price and
+        cumulative day volume (``None`` when the quote has none). For
+        every tracked level of ``symbol``:
+
+        - Traded through (``last`` below a BUY level, above a SELL
+          level): the level is cleared, shares ahead 0.
+        - Traded at the level's price: shares ahead go down by the
+          volume traded since the level's previous observation (all of
+          it is credited to this price, an estimate). With no volume in
+          the quote, or a volume that did not rise since the previous
+          observation, they go down by ``queue_no_volume_fraction`` of
+          the level's count at join, rounded up, at least one share; a
+          volume that did not rise on the first observation after the
+          level was joined only confirms the join's baseline. When the
+          level has no baseline yet, or the volume dropped (the
+          provider's day counter restarted), this observation only sets
+          the baseline.
+        - Otherwise nothing is worked off.
+
+        Every level's baseline moves to ``volume`` (when given) on every
+        call, whatever the price, so volume traded away from a level is
+        never credited to it later.
+        """
+        fraction = self.config.queue_no_volume_fraction
+        with self._queue_lock:
+            for key in [k for k in self._queue if k[0] == symbol]:
+                _, side, price = key
+                if side == OrderSide.BUY.value:
+                    through = last < price - _PRICE_TOL
+                else:
+                    through = last > price + _PRICE_TOL
+                at_price = same_price(last, price)
+                base = self._queue_volume.get(key)
+                first = key in self._queue_unobserved
+                self._queue_unobserved.discard(key)
+                if through:
+                    self._queue[key] = 0
+                elif at_price:
+                    stalled = volume is None or (
+                        base is not None and volume == base and not first
+                    )
+                    if stalled:
+                        seed = self._queue_seed.get(key, self._queue[key])
+                        # The epsilon keeps float noise (100 * 0.3 =
+                        # 30.000000000000004) from rounding up a share.
+                        step = max(1, math.ceil(seed * fraction - 1e-9))
+                        self._queue[key] = max(0, self._queue[key] - step)
+                    elif base is not None and volume > base:
+                        self._queue[key] = max(
+                            0, self._queue[key] - int(volume - base),
+                        )
+                if volume is not None:
+                    self._queue_volume[key] = int(volume)
 
     def observe_trade(
         self,
@@ -412,39 +575,104 @@ class OrderBookSimulator:
         # A buy print eats ask-side queue; a sell print eats bid-side.
         resting_side = "sell" if side == OrderSide.BUY else "buy"
         # Walk all keys at this price for the resting side.
-        for key in list(self._queue.keys()):
-            sym, ks, p = key
-            if sym != symbol or ks != resting_side:
-                continue
-            if not math.isclose(p, price, rel_tol=0.0, abs_tol=1e-4):
-                continue
-            self._queue[key] = max(0, self._queue[key] - qty)
+        with self._queue_lock:
+            for key in list(self._queue.keys()):
+                sym, ks, p = key
+                if sym != symbol or ks != resting_side:
+                    continue
+                if not same_price(p, price):
+                    continue
+                self._queue[key] = max(0, self._queue[key] - qty)
 
     def queue_position(
         self,
         symbol: str,
         side: OrderSide,
         price: float,
-        tick_size: float,
+        tick_size: float | None = None,
     ) -> int | None:
         """Current shares-ahead count for a limit at ``(symbol, side, price)``.
 
-        Returns ``None`` if we never recorded a join at that level.
+        Returns ``None`` if we never recorded a join at that level (or
+        it was forgotten since). This is the number the limit-fill queue
+        rule reads: a resting limit at exactly its price fills once it
+        is 0.
+
+        ``price`` is the order's own limit price, matched with
+        :func:`same_price`. ``tick_size`` is accepted for compatibility
+        and ignored: the level is never re-rounded to the current tick.
         """
-        key = (symbol, side.value, round_to_tick(price, tick_size) or price)
-        return self._queue.get(key)
+        with self._queue_lock:
+            key = self._find_level(symbol, side.value, price)
+            return None if key is None else self._queue[key]
+
+    def tracks_symbol(self, symbol: str) -> bool:
+        """True when at least one queue level of ``symbol`` is tracked."""
+        with self._queue_lock:
+            return any(k[0] == symbol for k in self._queue)
+
+    def retain_queue_levels(
+        self,
+        levels: Iterable[tuple[str, str, float]],
+        *,
+        symbols: Iterable[str] | None = None,
+    ) -> None:
+        """Forget every tracked level not in ``levels``.
+
+        ``levels``: ``(symbol, side value, price)`` of the limit orders
+        still resting; prices match with :func:`same_price`. A level
+        left by a filled or cancelled order would otherwise count as
+        queue ahead of the next order placed at that price.
+
+        ``symbols``: when given, only levels of these symbols are
+        considered; levels of other symbols are kept whatever
+        ``levels`` holds.
+        """
+        scope = None if symbols is None else set(symbols)
+        wanted: dict[tuple[str, str], list[float]] = {}
+        for sym, side, price in levels:
+            wanted.setdefault((sym, side), []).append(price)
+        with self._queue_lock:
+            for key in list(self._queue):
+                if scope is not None and key[0] not in scope:
+                    continue
+                prices = wanted.get((key[0], key[1]), ())
+                if not any(same_price(key[2], p) for p in prices):
+                    self._drop_level(key)
 
     def clear_queue(self, symbol: str | None = None) -> None:
         """Drop queue state. Optionally narrow to one symbol."""
-        if symbol is None:
-            self._queue.clear()
-            return
-        for key in list(self._queue):
-            if key[0] == symbol:
-                del self._queue[key]
+        with self._queue_lock:
+            if symbol is None:
+                self._queue.clear()
+                self._queue_seed.clear()
+                self._queue_volume.clear()
+                self._queue_unobserved.clear()
+                return
+            for key in list(self._queue):
+                if key[0] == symbol:
+                    self._drop_level(key)
+
+    def _find_level(
+        self, symbol: str, side: str, price: float,
+    ) -> tuple[str, str, float] | None:
+        """The tracked key of ``(symbol, side, price)``, matched with
+        :func:`same_price` (call with the queue lock held)."""
+        for key in self._queue:
+            if key[0] == symbol and key[1] == side and same_price(key[2], price):
+                return key
+        return None
+
+    def _drop_level(self, key: tuple[str, str, float]) -> None:
+        """Forget one level (call with the queue lock held)."""
+        self._queue.pop(key, None)
+        self._queue_seed.pop(key, None)
+        self._queue_volume.pop(key, None)
+        self._queue_unobserved.discard(key)
 
 
 __all__ = [
+    "same_price",
     "OrderBookConfig",
     "BookLevel",
     "OrderBook",

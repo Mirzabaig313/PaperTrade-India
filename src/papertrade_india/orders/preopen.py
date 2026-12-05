@@ -238,6 +238,7 @@ def run(ctx: BrokerContext) -> AuctionMatch:  # type: ignore[name-defined]
     from . import state as _state  # noqa: PLC0415
     from .book_helpers import (  # noqa: PLC0415
         fetch_fill_quote,
+        release_limit_queues,
         require_price_in_band,
         safe_prev_close,
     )
@@ -312,6 +313,8 @@ def run(ctx: BrokerContext) -> AuctionMatch:  # type: ignore[name-defined]
                         "stay pending: %s: %s", symbol, type(e).__name__, e)
             continue
         applied = _apply_match(ctx, match.fills)
+        # Filled or rejected legs no longer rest at their levels.
+        release_limit_queues(ctx, (symbol,))
         if not applied:
             continue
         # Each crossed share produces a buy fill AND a sell fill, so

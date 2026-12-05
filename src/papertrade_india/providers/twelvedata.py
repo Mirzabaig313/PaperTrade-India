@@ -17,6 +17,11 @@ An unknown symbol (code 404) or a payload that clearly says no data is
 available for the requested dates answers empty (``None`` / ``[]``).
 Authentication, plan, rate-limit (429) and server errors, and any other
 error payload, raise :class:`ProviderError`.
+
+A date range with no trading days comes back as HTTP 400 with the body
+``{"code": 400, "message": "No data is available on the specified dates.
+Try setting different start/end dates.", "status": "error", ...}``. The
+same payload in an HTTP 200 body is read the same way.
 """
 
 from __future__ import annotations
@@ -45,8 +50,8 @@ _BASE = "https://api.twelvedata.com"
 
 # Lower-cased message fragments by which Twelve Data says "nothing to
 # return" for an otherwise valid request (e.g. a date range with no bars,
-# sent as code 400). Kept short on purpose: an error message that does not
-# clearly say "no data" is treated as a failure.
+# sent as code 400 with HTTP status 400). Kept short on purpose: an error
+# message that does not clearly say "no data" is treated as a failure.
 _NO_DATA_PHRASES: tuple[str, ...] = (
     "no data is available",
 )

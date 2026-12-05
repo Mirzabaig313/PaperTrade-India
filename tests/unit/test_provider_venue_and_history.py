@@ -164,7 +164,12 @@ class _YFTzMissingError(_YFTickerMissingError):
 
 
 class _YFPricesMissingError(_YFTickerMissingError):
-    pass
+    """Same constructor and attributes as the library's class."""
+
+    def __init__(self, ticker, debug_info, yahoo_reason=None):  # noqa: ANN001
+        self.debug_info = debug_info
+        self.yahoo_reason = yahoo_reason
+        super().__init__(f"${ticker}: {yahoo_reason or 'no price data found ' + debug_info}")
 
 
 class _YFRateLimitError(Exception):
@@ -196,7 +201,12 @@ def _install_yahoo(
 
     ``mode``: ``"down"`` (network failure), ``"rate"`` (rate limited),
     ``"unknown"`` (Yahoo has no such symbol), ``"tz-flake"`` (timezone
-    lookup failed but the symbol exists), ``"ok"``.
+    lookup failed but the symbol exists), ``"ok"``, or
+    ``"status-<code>"`` (Yahoo answered an error status whose JSON body
+    the library reports as "prices missing" with the status in
+    ``debug_info``), ``"chart-error"`` (a ``chart.error`` body: only its
+    description survives, as ``yahoo_reason``), ``"no-chart"`` (a body
+    without ``chart``: nothing about it survives).
     ``flag``: whether ``history`` accepts ``raise_errors``.
     ``exceptions``: whether ``yfinance.exceptions`` can be imported.
     """
@@ -219,7 +229,26 @@ def _install_yahoo(
         if mode == "unknown":
             if ranged:
                 raise _YFTzMissingError("no timezone found")
-            raise _YFPricesMissingError("No data found, symbol may be delisted")
+            raise _YFPricesMissingError(
+                self.sym, " (period=1d)",
+                yahoo_reason="No data found, symbol may be delisted",
+            )
+        if mode.startswith("status-"):
+            # In this fake a range request fails its timezone lookup
+            # first; the one-day probe then reports the status.
+            if ranged:
+                raise _YFTzMissingError("no timezone found")
+            code = mode.split("-", 1)[1]
+            raise _YFPricesMissingError(
+                self.sym, f" (period=1d)(Yahoo status_code = {code})",
+            )
+        if mode == "chart-error":
+            raise _YFPricesMissingError(
+                self.sym, " (1d 2026-05-18 -> 2026-05-19)",
+                yahoo_reason="Internal error while fetching the chart",
+            )
+        if mode == "no-chart":
+            raise _YFPricesMissingError(self.sym, " (1d 2026-05-18 -> 2026-05-19)")
         if mode == "tz-flake":
             if ranged:
                 raise _YFTzMissingError("no timezone found")
@@ -346,3 +375,50 @@ def test_yfinance_without_mechanism_keeps_old_behaviour(
     assert YFinanceProvider().get_history("X", _DAY, _DAY) == []
     assert YFinanceProvider().get_quote("X") is None
     assert not any(c["raise_errors"] for c in calls)
+
+
+# ── An error status with a JSON body ─────────────────────────────
+#
+# yfinance reads the body of an error response and raises its "prices
+# missing" exception. Only the ``status_code`` shape keeps the HTTP status,
+# inside the exception's ``debug_info``; a 5xx, 429, 401 or 403 there is a
+# failure, any other status stays "no data". A ``chart.error``
+# body keeps just its description (the error code and HTTP status are
+# dropped), and a body without ``chart`` raises exactly what an empty chart
+# raises, so both stay "no data".
+
+
+@pytest.mark.parametrize("code", ["500", "503", "429", "401", "403"])
+def test_yfinance_error_status_body_raises(
+    monkeypatch: pytest.MonkeyPatch, code: str,
+) -> None:
+    _install_yahoo(monkeypatch, f"status-{code}")
+    with pytest.raises(ProviderError, match=f"status {code}"):
+        YFinanceProvider().get_quote("X")
+    # A range request reaches the status through the one-day probe.
+    with pytest.raises(ProviderError, match=f"status {code}"):
+        YFinanceProvider().get_history("X", _DAY, _DAY)
+    breaker = _breaker()
+    with pytest.raises(ProviderError):
+        breaker.get_quote("X")
+    assert breaker.health.total_failures == 1
+
+
+@pytest.mark.parametrize("code", ["404", "400"])
+def test_yfinance_other_status_body_is_empty(
+    monkeypatch: pytest.MonkeyPatch, code: str,
+) -> None:
+    _install_yahoo(monkeypatch, f"status-{code}")
+    assert YFinanceProvider().get_quote("NOSUCH") is None
+    assert YFinanceProvider().get_history("NOSUCH", _DAY, _DAY) == []
+
+
+@pytest.mark.parametrize("mode", ["chart-error", "no-chart"])
+def test_yfinance_body_without_a_status_stays_empty(
+    monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    # Nothing in the exception says whether Yahoo failed, so the
+    # conservative reading ("no data") is kept.
+    _install_yahoo(monkeypatch, mode)
+    assert YFinanceProvider().get_quote("X") is None
+    assert YFinanceProvider().get_history("X", _DAY, _DAY) == []
